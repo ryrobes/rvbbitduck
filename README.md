@@ -31,7 +31,7 @@ The extension you `LOAD` is named `rvbbit`. Functions live in the `rvbbit` schem
 - `rowset` and `query` shapes are listed in the catalog and raise when called. Dimension operators return `VARCHAR[]` rather than Postgres `SETOF`.
 - SQL validators understand `btrim($output) ~ 'regex'`, `$output !~ 'regex'`, `$output =` / `<>`, `length($inputs->>'field')` comparisons, and `AND` of those. Anything outside that subset is treated as passing, which is how Calliope treats a broken validator. Function-valued validators are stored and not run.
 - Heterogeneous `takes.nodes` are stored. Execution covers homogeneous `factor` takes with `vote`, `first_valid`, `evaluator`, and `consensus`.
-- The vss HNSW index is not linked. Build a `FLOAT[N]` column with `embed(...)::FLOAT[N]` (N must equal `rvbbit_embed_dim`, 1024 by default) and `INSTALL vss; LOAD vss;` yourself. CI covers brute-force `NEAREST`, not HNSW.
+- The vss HNSW index is not linked. `rvbbit.embed_index(table, text_column)` fills a `FLOAT[N]` column through `embed` (cache and dedupe included). If `vss` is loaded it creates the cosine HNSW index. If not, it says so and `NEAREST` stays a brute-force join. The index scan is `ORDER BY array_cosine_distance(embedding, constant_vector) LIMIT k`. `EXPLAIN` that query and look for `HNSW_INDEX_SCAN`. CI covers the fallback. The HNSW test is skipped when vss is not loaded.
 - `knn_text`, `topics`, `dedupe_groups`, and `diff` take `VARCHAR[]`, not a Postgres `regclass` plus a column name. Lists are capped at 2000 texts. `dedupe_groups` is pairwise cosine, so it is O(N²). `topics` runs a small deterministic k-means and caps k at 16. `nearest_label` is the embedding nearest-branch; `semantic_case` stays the Jev tree.
 - `image_part` checks the data-URL prefix or the PNG/JPEG signature. Pixel bounds (each side 256–1568) are enforced by Jev, not here. Remote URLs are rejected.
 - `truth_rank` follows the live Jev score shape: `criteria` is an array, and the answer is a numeric index plus a `legend`. Calliope 1.2.3 has no score-question SQL. The label returned is `legend[argmax(probabilities)]`, or the rounded index when probabilities are absent.
@@ -159,6 +159,24 @@ The 2.0.1 `GrammarExtension` API is enough to add rules, prepend expression alte
 
 It is not enough, without replacing a core expression rule, to drop a new infix into the comparison precedence cleanly. `MEANS`, `ABOUT`, and `NEAR` are a dedicated expression alternative, not a change to `LIKE` or `ComparisonOperator`. Details, including the forms that did not fit, are in [docs/SYNTAX.md](docs/SYNTAX.md).
 
+## Function reference
+
+[docs/FUNCTIONS.md](docs/FUNCTIONS.md) is the catalog. For each function it has the arguments and defaults, the return type, a one-line description, and a small example. Grammar forms there link to [docs/SYNTAX.md](docs/SYNTAX.md) instead of repeating the grammar. `scripts/check_functions.py` fails CI if that page and `duckdb_functions()` disagree about the `rvbbit` schema.
+
+| Category | Functions |
+|---|---|
+| Decisions | `truth`, `truth_score`, `choose`, `decide`, `truth_question`, `choice_question`, `semantic_case`, `prompt` |
+| Trees | `leaf`, `branch`, `choice_branch`, `decision_tree`, `decision_tree_batch`, `save_tree`, `tree`, `run_tree` |
+| Catalog operators | `means`, `about`, `summarize`, `classify`, `extract`, `condense`, `sentiment`, `contradicts`, `supports`, `implies`, `clean_year`, `redact`, `headline`, `safe_classify`, `themes`, `tags`, `aspects`, `entities`, `keyphrases`, `exec` |
+| Aggregates | `classify_collection`, `summarize_collection`, `consensus`, `collection_themes` |
+| Embeddings | `embed`, `similarity`, `nearest_label`, `embed_index`, `knn_text`, `topics`, `dedupe_groups`, `diff` |
+| Vision and rank | `image_part`, `box_question`, `locate`, `truth_rank` |
+| Ledger | `ledger`, `spend`, `ledger_reset` |
+| Operator DDL | `create_operator`, `set_operator_retry`, `set_operator_wards`, `set_operator_takes`, `operators` |
+| Session | `version`, `key_source`, `secret_configured`, `grammar_registered`, `cache_purge`, `cache_clear_memory`, `cache_stats`, `http_log`, `http_log_reset`, `max_post_batch`, `mock_reset`, `mock_fail_next`, `mock_noul` |
+
+`MEANS`, `ABOUT`, `NEAR`, `ABOVE`, `SUPPORTS`, `CONTRADICTS`, `IMPLIES`, `SEMANTIC CASE`, `DECIDE`, and `CREATE DECISION TREE` are the grammar forms. Turn them on with `SET active_grammar_extensions = ['rvbbit']`.
+
 ## Settings
 
 | Setting | Default | Role |
@@ -184,7 +202,7 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 ## Next
 
 1. **Heterogeneous `takes.nodes`.** Homogeneous `factor` takes already run. A receipt ledger is `rvbbit.ledger()` / `rvbbit.spend()`.
-2. **HNSW as an optional install.** vss stays out of this build. A later helper can create the `FLOAT[N]` column and the index when the user has `LOAD vss`. Brute-force `NEAREST` is what CI checks.
+2. **HNSW persistence and tuning.** `embed_index` creates the cosine index when `vss` is loaded. Index options such as `M` and `ef_construction` are still the `CREATE INDEX ... WITH (...)` form.
 3. **Grammar follow-ups, only if the API grows.** A real precedence slot for word operators, and a `WHEN` arm that can hold a comparison. Until then the function form stays the contract.
 4. **Live checks, still outside CI.** `scripts/live_smoke.sh` runs truth, choose, embed, locate, truth_rank, a nested `no` branch, `classify_collection`, and the ledger when `OPENROUTER_API_KEY` is set. CI runs `scripts/transport_smoke.sh` against a local HTTP/HTTPS server instead, and refuses to spend a key.
 5. **WASM transport.** The native client is libcurl. An emscripten build needs its own POST implementation behind `LivePostMany`.

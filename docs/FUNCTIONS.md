@@ -1,0 +1,404 @@
+# Function reference
+
+Every function registered in the `rvbbit` schema is listed here. `scripts/check_functions.py` fails if this page drifts from `duckdb_functions()`. Grammar forms are named at the bottom and specified in [SYNTAX.md](SYNTAX.md).
+
+Examples use `SET rvbbit_transport = 'mock'`, so the outputs below are the mock embedder and the mock judge. A live key returns the model's own text.
+
+## Contents
+
+- [Decisions](#decisions)
+- [Trees](#trees)
+- [Catalog operators](#catalog-operators)
+- [Aggregates](#aggregates)
+- [Embeddings and NEAREST](#embeddings-and-nearest)
+- [Vision, locate, and rank](#vision-locate-and-rank)
+- [Ledger](#ledger)
+- [Operator DDL](#operator-ddl)
+- [Session and test helpers](#session-and-test-helpers)
+- [Grammar](#grammar)
+- [Settings and the secret](#settings-and-the-secret)
+
+## Decisions
+
+### `rvbbit.truth(state VARCHAR, predicate VARCHAR, threshold DOUBLE = 0.5) → BOOLEAN`
+
+True when the state meets the predicate at or above the threshold.
+
+```sql
+SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel');
+-- true
+```
+
+### `rvbbit.truth_score(state VARCHAR, predicate VARCHAR) → DOUBLE`
+
+The same judgment as a score in `[0, 1]`.
+
+```sql
+SELECT rvbbit.truth_score('please cancel the appointment', 'the customer wants to cancel');
+-- 0.91
+```
+
+### `rvbbit.choose(state VARCHAR, categories VARCHAR or VARCHAR[]) → VARCHAR`
+
+One label from the allowed list.
+
+```sql
+SELECT rvbbit.choose('this is a billing problem', ['billing', 'technical', 'other']);
+-- billing
+```
+
+### `rvbbit.decide(state VARCHAR, questions VARCHAR, model VARCHAR = NULL) → VARCHAR`
+
+Runs a JSON object of typed questions. `model` NULL uses the configured decision model.
+
+```sql
+SELECT rvbbit.decide('please cancel', '{"cancel":{"type":"noul","instructions":"wants to cancel"}}');
+```
+
+### `rvbbit.truth_question(predicate VARCHAR) → VARCHAR`
+
+Builds the JSON question `truth` sends.
+
+### `rvbbit.choice_question(categories VARCHAR or VARCHAR[]) → VARCHAR`
+
+Builds the JSON question `choose` sends.
+
+### `rvbbit.semantic_case(state VARCHAR, predicates VARCHAR[], labels VARCHAR[], otherwise_label VARCHAR = 'unmatched') → VARCHAR`
+
+### `rvbbit.semantic_case(state VARCHAR, predicates VARCHAR[], labels VARCHAR[], thresholds DOUBLE[], otherwise_label VARCHAR = 'unmatched') → VARCHAR`
+
+First matching predicate wins. The five-argument form uses a threshold per predicate.
+
+```sql
+SELECT rvbbit.semantic_case(
+    'please cancel this subscription',
+    ['Does the customer want to cancel?', 'Is billing the concern?'],
+    ['retention', 'finance'],
+    'routine');
+-- retention
+```
+
+### `rvbbit.prompt(text VARCHAR, instruction VARCHAR) → VARCHAR`
+
+One chat completion. The instruction is the task. The text is the evidence.
+
+```sql
+SELECT rvbbit.prompt('please cancel the order', 'Reply in one word.');
+```
+
+## Trees
+
+`decision_tree`, `decision_tree_batch`, and `run_tree` return this struct, or a list of it:
+
+`STRUCT(version VARCHAR, tree_id VARCHAR, status VARCHAR, label VARCHAR, steps INTEGER, path VARCHAR, error VARCHAR, stopped_at VARCHAR, missing_inputs VARCHAR)`
+
+### `rvbbit.leaf(label VARCHAR) → VARCHAR`
+
+A terminal node. The value is JSON the walker understands.
+
+### `rvbbit.branch(question VARCHAR, yes VARCHAR, no VARCHAR, threshold DOUBLE = 0.5, inputs VARCHAR[] = NULL) → VARCHAR`
+
+A yes/no node. `yes` and `no` are node JSON from `leaf`, `branch`, or `choice_branch`.
+
+### `rvbbit.choice_branch(question VARCHAR, choices VARCHAR, routes VARCHAR, inputs VARCHAR[] = NULL) → VARCHAR`
+
+A multi-way node. `choices` and `routes` are JSON arrays of the same length.
+
+### `rvbbit.decision_tree(state VARCHAR, tree VARCHAR, max_steps INTEGER = 16) → tree struct`
+
+Walks a tree. The nested `no` branch on a thank-you note returns `routine`.
+
+```sql
+SELECT (rvbbit.decision_tree(
+    'thanks for the help today',
+    rvbbit.branch('the customer wants to cancel',
+        yes := rvbbit.leaf('retention'),
+        no := rvbbit.branch('this is about billing',
+            yes := rvbbit.leaf('finance'),
+            no := rvbbit.leaf('routine'))))).label;
+-- routine
+```
+
+### `rvbbit.decision_tree_batch(states VARCHAR[], tree VARCHAR, max_steps INTEGER = 16) → tree struct[]`
+
+The same walk for many states. One shared question is one HTTP call.
+
+### `rvbbit.save_tree(name VARCHAR, tree VARCHAR) → BOOLEAN`
+
+Stores a named tree in memory and, when `rvbbit_cache_path` is set, in that file.
+
+### `rvbbit.tree(name VARCHAR) → VARCHAR`
+
+Returns the stored tree JSON.
+
+### `rvbbit.run_tree(name VARCHAR, state VARCHAR, max_steps INTEGER = 16) → tree struct`
+
+Walks a tree saved with `save_tree`.
+
+## Catalog operators
+
+These are the seeded operators. `rvbbit.operators()` lists `name`, `shape`, `return_type`, `arg_names`, `model`, `parser`, `infix_word`, `description`, and whether retry, wards, takes, or steps are set. `rvbbit.exec(name, a [, b [, c]]) → VARCHAR` runs one by name.
+
+Mock outputs below are the deterministic stand-ins.
+
+| Function | Returns | What it does |
+|---|---|---|
+| `rvbbit.means(text VARCHAR, criterion VARCHAR)` | `BOOLEAN` | Does the text express the criterion? |
+| `rvbbit.about(text VARCHAR, topic VARCHAR)` | `DOUBLE` | Relevance in `[0, 1]`. |
+| `rvbbit.summarize(text VARCHAR)` | `VARCHAR` | One sentence. |
+| `rvbbit.classify(text VARCHAR, categories VARCHAR)` | `VARCHAR` | One category from the comma-separated list. |
+| `rvbbit.extract(text VARCHAR, what VARCHAR)` | `VARCHAR` | The value described by `what`, or `NULL`. |
+| `rvbbit.condense(text VARCHAR)` | `VARCHAR` | A 1–3 sentence summary. |
+| `rvbbit.sentiment(text VARCHAR)` | `VARCHAR` | `positive`, `negative`, `neutral`, or `mixed`. |
+| `rvbbit.contradicts(a VARCHAR, b VARCHAR)` | `BOOLEAN` | A and B cannot both be true. |
+| `rvbbit.supports(a VARCHAR, b VARCHAR)` | `BOOLEAN` | A is evidence for B. |
+| `rvbbit.implies(a VARCHAR, b VARCHAR)` | `BOOLEAN` | A entails B. |
+| `rvbbit.clean_year(text VARCHAR)` | `VARCHAR` | A 4-digit year, or `unknown`. Retries until the shape matches. |
+| `rvbbit.redact(text VARCHAR)` | `VARCHAR` | Strips emails, phones, and similar identifiers. |
+| `rvbbit.headline(text VARCHAR)` | `VARCHAR` | A short headline. Three takes, then an evaluator. |
+| `rvbbit.safe_classify(text VARCHAR, categories VARCHAR)` | `VARCHAR` | Classifies, then clamps the answer to the list. |
+| `rvbbit.themes(text VARCHAR)` | `VARCHAR[]` | Up to five theme labels for one text. |
+| `rvbbit.tags(text VARCHAR)` | `VARCHAR[]` | Filing tags for one text. |
+| `rvbbit.aspects(text VARCHAR)` | `VARCHAR[]` | Product aspects mentioned in one review. |
+| `rvbbit.entities(text VARCHAR)` | `VARCHAR[]` | Named entities in one text. |
+| `rvbbit.keyphrases(text VARCHAR)` | `VARCHAR[]` | Salient noun phrases in one text. |
+
+```sql
+SELECT rvbbit.sentiment('please cancel this order');
+-- negative
+
+SELECT rvbbit.means('please cancel this order', 'wants to cancel');
+-- true
+
+SELECT rvbbit.themes('please cancel the billing problem');
+-- [Cancellation, Billing]
+```
+
+## Aggregates
+
+A group keeps at most 48 distinct texts, each cut at 400 characters. More than 12 texts are reduced in chunks. Several of these in one `GROUP BY` share one chat POST.
+
+### `rvbbit.classify_collection(text VARCHAR, categories VARCHAR) → VARCHAR`
+
+One category for the group. `categories` should be constant inside the group.
+
+```sql
+SELECT region, rvbbit.classify_collection(body, 'billing,shipping,other')
+FROM tickets
+GROUP BY region;
+-- east | billing
+-- west | shipping
+```
+
+### `rvbbit.summarize_collection(text VARCHAR) → VARCHAR`
+
+One sentence for the group.
+
+```sql
+SELECT rvbbit.summarize_collection(body) FROM (VALUES ('revenue grew in asia')) t(body);
+-- Summary of: - revenue grew in asia
+```
+
+### `rvbbit.consensus(text VARCHAR) → VARCHAR`
+
+One consensus sentence for the group.
+
+```sql
+SELECT rvbbit.consensus(body) FROM (VALUES ('please cancel the billing charge')) t(body);
+-- consensus: - please cancel the billing charge
+```
+
+### `rvbbit.collection_themes(text VARCHAR) → VARCHAR[]`
+
+Themes for the group, not the per-row `themes` list.
+
+```sql
+SELECT rvbbit.collection_themes(body)
+FROM (VALUES ('please cancel the billing problem')) t(body);
+-- [Cancellation, Billing]
+```
+
+## Embeddings and NEAREST
+
+### `rvbbit.embed(text VARCHAR, mode VARCHAR = '') → FLOAT[]`
+
+The list length is `rvbbit_embed_dim` when that is at least 2, otherwise the secret or 1024. `mode` is `query` or `document` for nomic, e5, and bge prefixes. Empty sends the raw text.
+
+```sql
+SELECT len(rvbbit.embed('please cancel the order'));
+-- 1024
+```
+
+### `rvbbit.similarity(left VARCHAR, right VARCHAR) → DOUBLE`
+
+Cosine of the two embeddings.
+
+### `rvbbit.nearest_label(text VARCHAR, conditions VARCHAR[], results VARCHAR[], otherwise_label VARCHAR = '', min_score DOUBLE = 0) → VARCHAR`
+
+The result whose condition vector is nearest, or `otherwise_label` below `min_score`.
+
+### `rvbbit.embed_index(table_name VARCHAR, text_column VARCHAR, embedding_column VARCHAR = 'embedding', mode VARCHAR = '') → VARCHAR`
+
+Adds or fills `embedding_column` as `FLOAT[N]` by calling `embed`, so the cache and dedupe apply. When `vss` is loaded, creates a cosine HNSW index. When it is not, the message says search stays brute force.
+
+```sql
+SELECT rvbbit.embed_index('tickets', 'body');
+-- Filled "main"."tickets".embedding as FLOAT[1024] (3 rows embedded). vss is not loaded, so search stays brute force. ...
+```
+
+The index scan is a top-k over cosine distance, with a constant query vector. `rvbbit.embed` is volatile, so embed the query first and pass the list. `HNSW_INDEX_SCAN` in the physical plan means the index was used.
+
+```sql
+EXPLAIN
+SELECT body FROM tickets
+ORDER BY array_cosine_distance(embedding, [/* 1024 floats */]::FLOAT[1024])
+LIMIT 5;
+```
+
+`NEAREST BY SIMILARITY` stays a lateral join and does not use the index. It is the brute-force shape, including when vss is not loaded. See [SYNTAX.md](SYNTAX.md).
+
+```sql
+SELECT d.body
+FROM (SELECT rvbbit.embed('cancel my subscription')::FLOAT[1024] AS embedding) q
+JOIN tickets d
+NEAREST 1 BY SIMILARITY array_cosine_similarity(q.embedding, d.embedding);
+-- please cancel the order
+```
+
+### `rvbbit.knn_text(query VARCHAR, texts VARCHAR[], k INTEGER) → TABLE(value VARCHAR, score DOUBLE)`
+
+### `rvbbit.topics(texts VARCHAR[], k INTEGER) → TABLE(cluster_id INTEGER, size INTEGER, exemplar VARCHAR)`
+
+### `rvbbit.dedupe_groups(texts VARCHAR[]) → TABLE(group_id INTEGER, representative VARCHAR, size INTEGER, members VARCHAR[])`
+
+### `rvbbit.dedupe_groups(texts VARCHAR[], threshold DOUBLE) → TABLE(group_id INTEGER, representative VARCHAR, size INTEGER, members VARCHAR[])`
+
+The one-argument form uses cosine threshold 0.7. Texts at or above the threshold share a group.
+
+### `rvbbit.diff(left VARCHAR[], right VARCHAR[], k INTEGER) → TABLE(text VARCHAR, novelty DOUBLE)`
+
+## Vision, locate, and rank
+
+### `rvbbit.image_part(image VARCHAR or BLOB) → VARCHAR`
+
+Wraps a data URL or PNG/JPEG bytes as a model image part. No network call.
+
+### `rvbbit.box_question(target VARCHAR) → VARCHAR`
+
+The JSON box question `locate` sends.
+
+### `rvbbit.locate(state VARCHAR, target VARCHAR, model VARCHAR = NULL) → STRUCT(top DOUBLE, bottom DOUBLE, left DOUBLE, right DOUBLE, confidence DOUBLE)`
+
+A box, as fractions of the image, from Jev 1.14. `model` NULL uses the configured decision model.
+
+```sql
+SELECT (rvbbit.locate(rvbbit.image_part(photo), 'the cancel button')).top;
+```
+
+### `rvbbit.truth_rank(state VARCHAR, question VARCHAR, levels VARCHAR[], model VARCHAR = NULL) → VARCHAR`
+
+One of `levels`. The mock maps a slow meal to a label in that list.
+
+```sql
+SELECT rvbbit.truth_rank(
+    'this is a billing problem',
+    'which queue should take it',
+    ['billing', 'shipping', 'other']);
+-- billing
+```
+
+## Ledger
+
+### `rvbbit.ledger() → TABLE(seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR, prompt_tokens BIGINT, completion_tokens BIGINT, cost DECIMAL(18,9), cache_hit BOOLEAN, latency_ms BIGINT, status INTEGER, recorded_at TIMESTAMPTZ)`
+
+One row per OpenRouter call and per cache hit. `recorded_at` is UTC and renders in the session time zone. Cache hits cost 0. The API key is never stored.
+
+### `rvbbit.spend() → TABLE(requests BIGINT, http_requests BIGINT, cache_hits BIGINT, prompt_tokens BIGINT, completion_tokens BIGINT, cost DECIMAL(18,9))`
+
+`cost` is the exact sum of `ledger().cost`.
+
+```sql
+SELECT rvbbit.ledger_reset();
+SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel');
+SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel');
+SELECT http_requests, cache_hits, cost FROM rvbbit.spend();
+-- 1 | 1 | 0.000000017
+```
+
+The mock decision costs `0.000000017`. The second call is a cache hit and costs `0.000000000`. `spend().cost` equals `sum(ledger().cost)`.
+
+### `rvbbit.ledger_reset() → BOOLEAN`
+
+Clears the in-memory ledger and, when a cache file is open, deletes its `ledger` rows.
+
+## Operator DDL
+
+### `rvbbit.create_operator(name VARCHAR, arg_names VARCHAR[], return_type VARCHAR, system_prompt VARCHAR = '', user_prompt VARCHAR = '', shape VARCHAR = 'scalar', model VARCHAR = 'openai/gpt-6-luna', parser VARCHAR = NULL, max_tokens INTEGER = 256, description VARCHAR = '', steps VARCHAR = NULL, infix_word VARCHAR = '') → VARCHAR`
+
+Creates a catalog operator. A scalar or dimension operator with 1 to 3 arguments also becomes a macro in `main`, and the result is `macro`. Otherwise the result is `exec` and the operator is only `rvbbit.exec`. An omitted parser is `yes_no` for `bool`, `score_0_1` for `float8`, and `strip` otherwise.
+
+### `rvbbit.set_operator_retry(name VARCHAR, retry_config VARCHAR = NULL) → BOOLEAN`
+
+### `rvbbit.set_operator_wards(name VARCHAR, wards_config VARCHAR = NULL) → BOOLEAN`
+
+### `rvbbit.set_operator_takes(name VARCHAR, takes_config VARCHAR = NULL) → BOOLEAN`
+
+### `rvbbit.operators() → TABLE(name VARCHAR, shape VARCHAR, return_type VARCHAR, arg_names VARCHAR, model VARCHAR, parser VARCHAR, infix_word VARCHAR, description VARCHAR, has_retry BOOLEAN, has_wards BOOLEAN, has_takes BOOLEAN, has_steps BOOLEAN)`
+
+### `rvbbit.exec(name VARCHAR, a VARCHAR [, b VARCHAR [, c VARCHAR]]) → VARCHAR`
+
+## Session and test helpers
+
+| Function | Returns | What it does |
+|---|---|---|
+| `rvbbit.version()` | `VARCHAR` | Extension build id. |
+| `rvbbit.key_source()` | `VARCHAR` | `secret`, `env`, or `none`. |
+| `rvbbit.secret_configured()` | `BOOLEAN` | A key is available. |
+| `rvbbit.grammar_registered()` | `BOOLEAN` | The grammar extension object was registered. |
+| `rvbbit.cache_purge()` | `BOOLEAN` | Drops memory and file cache entries. |
+| `rvbbit.cache_clear_memory()` | `BOOLEAN` | Drops only the memory cache. |
+| `rvbbit.cache_stats()` | `TABLE(hits, misses, l2_hits, entries, http_calls BIGINT)` | Cache counters. |
+| `rvbbit.http_log()` | `TABLE(seq BIGINT, kind VARCHAR, url VARCHAR, status INTEGER, body VARCHAR)` | Recent HTTP calls. The key is not logged. |
+| `rvbbit.http_log_reset()` | `BOOLEAN` | Clears that log and the batch counter. |
+| `rvbbit.max_post_batch()` | `BIGINT` | Largest POST since the last reset, in distinct bodies. |
+| `rvbbit.mock_reset()` | `BOOLEAN` | Clears mock failures and noul overrides. |
+| `rvbbit.mock_fail_next(count INTEGER, status INTEGER)` | `BOOLEAN` | The next `count` mock calls return `status`. |
+| `rvbbit.mock_fail_next(count INTEGER, status INTEGER, body VARCHAR)` | `BOOLEAN` | Same, and `body` is the response JSON. |
+| `rvbbit.mock_noul(state_substr VARCHAR, instruction_substr VARCHAR, score DOUBLE)` | `BOOLEAN` | Forces a mock noul score. |
+
+## Grammar
+
+Off until `SET active_grammar_extensions = ['rvbbit']`. The full forms, and the ones that did not fit, are in [SYNTAX.md](SYNTAX.md). Each form rewrites to a function on this page.
+
+| Form | Rewrites to |
+|---|---|
+| `expr MEANS 'criterion'` | `rvbbit.means` |
+| `expr MEANS 'criterion' ABOVE n` | `rvbbit.truth(expr, criterion, n)` |
+| `expr ABOUT 'topic'` | `rvbbit.about` |
+| `expr ABOUT 'topic' ABOVE n` | `rvbbit.about(expr, topic) > n` |
+| `expr NEAR 'text'` | `rvbbit.similarity` |
+| `expr NEAR 'text' ABOVE n` | `rvbbit.similarity(expr, text) > n` |
+| `a SUPPORTS b`, `a CONTRADICTS b`, `a IMPLIES b` | `rvbbit.supports`, `rvbbit.contradicts`, `rvbbit.implies` |
+| `SEMANTIC CASE ON ... WHEN ... THEN ... ELSE ... END` | `rvbbit.decision_tree` of `rvbbit.branch` / `rvbbit.leaf`, then `.label` |
+| `DECIDE name FOR expr` | `rvbbit.run_tree` |
+| `CREATE DECISION TREE name AS ... YES ... NO ...` | `rvbbit.save_tree` of a `branch` / `leaf` tree |
+
+`SEMANTIC CASE` builds the same kind of tree you can write with `branch` and `leaf`. `semantic_case` is the function form of a first-match list. `ABOVE` is not valid on `SUPPORTS`, `CONTRADICTS`, or `IMPLIES`.
+
+## Settings and the secret
+
+Session settings are in the README settings table. The secret is `CREATE SECRET`:
+
+```sql
+CREATE SECRET (
+    TYPE openrouter,
+    KEY 'sk-or-v1-...',
+    BASE_URL 'https://openrouter.ai',
+    DECISION_MODEL 'typesafe/jev-1.13',
+    CHAT_MODEL 'openai/gpt-6-luna',
+    EMBED_MODEL 'mongodb/voyage-4',
+    EMBED_DIM 1024
+);
+```
+
+`KEY` and `API_KEY` are the same slot. Both are redacted. An empty scope is stored as `openrouter`. `rvbbit_ignore_env` skips `OPENROUTER_API_KEY`. A 401 includes OpenRouter's message when the body has one, for example `API key expired`, and never the key.

@@ -6,9 +6,13 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/query_parameters.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <initializer_list>
 #include <unordered_map>
@@ -719,6 +723,214 @@ unique_ptr<FunctionData> DiffBind(ClientContext &context, TableFunctionBindInput
 	return std::move(data);
 }
 
+string QuoteIdent(const string &part) {
+	string out = "\"";
+	for (auto ch : part) {
+		if (ch == '"') {
+			out += "\"\"";
+		} else {
+			out.push_back(ch);
+		}
+	}
+	out.push_back('"');
+	return out;
+}
+
+bool PlainIdent(const string &part) {
+	if (part.empty() || part.size() > 128) {
+		return false;
+	}
+	auto first = static_cast<unsigned char>(part[0]);
+	if (!std::isalpha(first) && part[0] != '_') {
+		return false;
+	}
+	for (auto ch : part) {
+		auto c = static_cast<unsigned char>(ch);
+		if (!std::isalnum(c) && ch != '_') {
+			return false;
+		}
+	}
+	return true;
+}
+
+string QualifiedName(Connection &con, string table) {
+	table = Trim(table);
+	string schema;
+	string name = table;
+	auto dot = table.find('.');
+	if (dot != string::npos) {
+		schema = table.substr(0, dot);
+		name = table.substr(dot + 1);
+		if (name.find('.') != string::npos) {
+			throw InvalidInputException("embed_index table name must be schema.table or a single identifier");
+		}
+	}
+	if (!PlainIdent(name) || (!schema.empty() && !PlainIdent(schema))) {
+		throw InvalidInputException("embed_index names must be plain identifiers");
+	}
+	if (schema.empty()) {
+		auto current = con.Query("SELECT current_schema()");
+		if (current->HasError()) {
+			throw InvalidInputException(current->GetError());
+		}
+		auto chunk = current->Fetch();
+		schema = StringValue::Get(chunk->GetValue(0, 0));
+	}
+	return QuoteIdent(schema) + "." + QuoteIdent(name);
+}
+
+string OneString(Connection &con, const string &sql, bool &found) {
+	found = false;
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		throw InvalidInputException(result->GetError());
+	}
+	auto chunk = result->Fetch();
+	if (!chunk || chunk->size() == 0 || chunk->GetValue(0, 0).IsNull()) {
+		return "";
+	}
+	found = true;
+	return chunk->GetValue(0, 0).ToString();
+}
+
+void Must(Connection &con, const string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		throw InvalidInputException(result->GetError());
+	}
+}
+
+string SqlLiteral(const string &value) {
+	string out = "'";
+	for (auto ch : value) {
+		if (ch == '\'') {
+			out += "''";
+		} else {
+			out.push_back(ch);
+		}
+	}
+	out.push_back('\'');
+	return out;
+}
+
+string EmbedIndexOne(ClientContext &context, const string &table, const string &text_column,
+                     const string &embedding_column, const string &mode) {
+	if (!PlainIdent(text_column) || !PlainIdent(embedding_column)) {
+		throw InvalidInputException("embed_index column names must be plain identifiers");
+	}
+	auto settings = LoadSettings(context);
+	auto provider = ResolveProvider(context, settings);
+	auto dim = provider.embed_dim;
+	Connection con(*context.db);
+	auto qualified = QualifiedName(con, table);
+	auto dot = qualified.find('.');
+	auto schema_sql = qualified.substr(0, dot);
+	auto table_sql = qualified.substr(dot + 1);
+	auto text_sql = QuoteIdent(text_column);
+	auto embedding_sql = QuoteIdent(embedding_column);
+	auto schema_lit = SqlLiteral(schema_sql.substr(1, schema_sql.size() - 2));
+	auto table_lit = SqlLiteral(table_sql.substr(1, table_sql.size() - 2));
+	auto text_lit = SqlLiteral(text_column);
+	auto embedding_lit = SqlLiteral(embedding_column);
+	bool found = false;
+	auto table_type = OneString(con,
+	                            "SELECT table_type FROM information_schema.tables WHERE table_schema = " + schema_lit +
+	                                " AND table_name = " + table_lit,
+	                            found);
+	if (!found) {
+		throw InvalidInputException("embed_index: table " + qualified + " does not exist");
+	}
+	if (table_type != "BASE TABLE") {
+		throw InvalidInputException("embed_index: " + qualified + " is a " + table_type + ", not a base table");
+	}
+	auto text_type = OneString(con,
+	                           "SELECT data_type FROM information_schema.columns WHERE table_schema = " + schema_lit +
+	                               " AND table_name = " + table_lit + " AND column_name = " + text_lit,
+	                           found);
+	if (!found) {
+		throw InvalidInputException("embed_index: column " + text_sql + " does not exist on " + qualified);
+	}
+	if (text_type != "VARCHAR") {
+		throw InvalidInputException("embed_index: " + text_sql + " is " + text_type + ", expected VARCHAR");
+	}
+	auto array_type = "FLOAT[" + std::to_string(dim) + "]";
+	auto existing = OneString(con,
+	                          "SELECT data_type FROM information_schema.columns WHERE table_schema = " + schema_lit +
+	                              " AND table_name = " + table_lit + " AND column_name = " + embedding_lit,
+	                          found);
+	if (!found) {
+		Must(con, "ALTER TABLE " + qualified + " ADD COLUMN " + embedding_sql + " " + array_type);
+	} else if (existing != array_type) {
+		throw InvalidInputException("embed_index: " + embedding_sql + " is " + existing + ", expected " + array_type);
+	}
+	auto pending = OneString(con,
+	                         "SELECT count(*)::VARCHAR FROM " + qualified + " WHERE " + embedding_sql +
+	                             " IS NULL AND " + text_sql + " IS NOT NULL",
+	                         found);
+	// The UPDATE runs on a second connection, which does not inherit this session's settings.
+	Must(con, "SET rvbbit_transport = " + SqlLiteral(settings.transport));
+	Must(con, "SET rvbbit_ignore_env = " + string(settings.ignore_env ? "true" : "false"));
+	Must(con, "SET rvbbit_embed_dim = " + std::to_string(settings.embed_dim));
+	Must(con, "SET rvbbit_embed_model = " + SqlLiteral(settings.embed_model));
+	Must(con, "SET rvbbit_cache_path = " + SqlLiteral(settings.cache_path));
+	Must(con, "SET rvbbit_max_concurrency = " + std::to_string(settings.max_concurrency));
+	auto mode_sql = Trim(mode).empty() ? string() : ", " + SqlLiteral(mode);
+	Must(con, "UPDATE " + qualified + " SET " + embedding_sql + " = rvbbit.embed(" + text_sql + mode_sql + ")::" +
+	              array_type + " WHERE " + embedding_sql + " IS NULL AND " + text_sql + " IS NOT NULL");
+	auto index = table_sql.substr(1, table_sql.size() - 2) + "_" + embedding_column + "_hnsw";
+	if (!PlainIdent(index)) {
+		throw InvalidInputException("embed_index: could not name an index for " + qualified);
+	}
+	auto index_sql = QuoteIdent(index);
+	bool vss = false;
+	auto loaded = OneString(con, "SELECT loaded::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'vss'", found);
+	if (found && loaded == "true") {
+		vss = true;
+	}
+	string message = "Filled " + qualified + "." + embedding_column + " as " + array_type + " (" + pending +
+	                 " rows embedded). ";
+	if (vss) {
+		Must(con, "CREATE INDEX IF NOT EXISTS " + index_sql + " ON " + qualified + " USING HNSW (" + embedding_sql +
+		              ") WITH (metric = 'cosine')");
+		message += "Created HNSW index " + index +
+		           ". The scan matches ORDER BY array_cosine_distance(" + embedding_column +
+		           ", constant) LIMIT k, with a constant " + array_type +
+		           " query vector. EXPLAIN that query and look for HNSW_INDEX_SCAN:\n"
+		           "EXPLAIN SELECT * FROM " +
+		           qualified + " ORDER BY array_cosine_distance(" + embedding_column + ", [/* " + std::to_string(dim) +
+		           " floats */]::" + array_type + ") LIMIT 5;";
+	} else {
+		message += "vss is not loaded, so search stays brute force. INSTALL vss; LOAD vss; then call "
+		           "rvbbit.embed_index again to add the HNSW index. Until then:\n"
+		           "SELECT t." +
+		           text_column + " FROM (SELECT rvbbit.embed('query')::" + array_type +
+		           " AS embedding) q JOIN " + qualified + " t NEAREST 5 BY SIMILARITY array_cosine_similarity(q.embedding, t." +
+		           embedding_column + ");";
+	}
+	return message;
+}
+
+void EmbedIndexFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	for (idx_t row = 0; row < args.size(); row++) {
+		string table;
+		string text_column;
+		string embedding_column = "embedding";
+		string mode;
+		if (!ArgString(args.data[0], row, table) || !ArgString(args.data[1], row, text_column)) {
+			SetNull(result, row);
+			continue;
+		}
+		if (args.ColumnCount() > 2 && !args.data[2].GetValue(row).IsNull()) {
+			embedding_column = StringValue::Get(args.data[2].GetValue(row));
+		}
+		if (args.ColumnCount() > 3 && !args.data[3].GetValue(row).IsNull()) {
+			mode = StringValue::Get(args.data[3].GetValue(row));
+		}
+		result.SetValue(row, Value(EmbedIndexOne(context, table, text_column, embedding_column, mode)));
+	}
+}
+
 ScalarFunction EmbedFun(const string &name, std::initializer_list<FunctionParameter> params, LogicalType ret,
                        scalar_function_t func) {
 	ScalarFunction fun(Identifier(name), params, std::move(ret), func);
@@ -768,6 +980,12 @@ void RegisterEmbeddingFunctions(ExtensionLoader &loader) {
 	                    LogicalType::INTEGER},
 	                   RowScan, DiffBind, RowInit);
 	loader.RegisterFunction(diff);
+	loader.RegisterFunction(EmbedFun(
+	    "embed_index",
+	    {FunctionParameter("table_name", LogicalType::VARCHAR), FunctionParameter("text_column", LogicalType::VARCHAR),
+	     FunctionParameter("embedding_column", LogicalType::VARCHAR, Value("embedding")),
+	     FunctionParameter("mode", LogicalType::VARCHAR, Value(""))},
+	    LogicalType::VARCHAR, EmbedIndexFunction));
 }
 
 } // namespace rvbbit

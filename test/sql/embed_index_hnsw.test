@@ -1,0 +1,52 @@
+# name: test/sql/embed_index_hnsw.test
+# description: embed_index creates a cosine HNSW index when vss is loaded
+# group: [sql]
+
+# Skipped when vss is not built or cannot be loaded. The fallback is embed_index.test.
+require vss
+
+require rvbbit
+
+statement ok
+SET rvbbit_transport='mock';
+
+statement ok
+SET rvbbit_ignore_env=true;
+
+statement ok
+SET rvbbit_embed_dim=32;
+
+statement ok
+CREATE TABLE tickets(id INTEGER, body VARCHAR);
+
+statement ok
+INSERT INTO tickets VALUES
+    (1, 'please cancel the order'),
+    (2, 'thanks for the wonderful help');
+
+query I
+SELECT contains(msg, 'Created HNSW index') AND contains(msg, 'HNSW_INDEX_SCAN')
+FROM (SELECT rvbbit.embed_index('tickets', 'body') AS msg) t;
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'tickets_embedding_hnsw';
+----
+1
+
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+statement ok
+PRAGMA explain_output = 'PHYSICAL_ONLY';
+
+# The index scan matches ORDER BY array_cosine_distance(column, constant) LIMIT k.
+query TT
+EXPLAIN
+SELECT body
+FROM tickets
+ORDER BY array_cosine_distance(embedding, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.1, 0.2]::FLOAT[32])
+LIMIT 1;
+----
+physical_plan	<REGEX>:.*HNSW_INDEX_SCAN.*

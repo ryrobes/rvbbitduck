@@ -1,0 +1,77 @@
+# name: test/sql/embed_index.test
+# description: embed_index fills FLOAT[N] and falls back when vss is absent
+# group: [sql]
+
+require rvbbit
+
+statement ok
+SET rvbbit_transport='mock';
+
+statement ok
+SET rvbbit_ignore_env=true;
+
+statement ok
+SET rvbbit_embed_dim=32;
+
+statement ok
+CREATE TABLE tickets(id INTEGER, body VARCHAR);
+
+statement ok
+INSERT INTO tickets VALUES
+    (1, 'please cancel the order'),
+    (2, 'please cancel the order'),
+    (3, 'thanks for the wonderful help');
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+query I
+SELECT contains(rvbbit.embed_index('tickets', 'body'), 'vss is not loaded')
+   AND contains(rvbbit.embed_index('tickets', 'body'), 'brute force');
+----
+true
+
+query I
+SELECT count(*) FROM tickets WHERE len(embedding) = 32;
+----
+3
+
+# Three rows, two distinct texts: one embeddings POST, and the duplicate is not sent twice.
+query I
+SELECT count(*) = 1 FROM rvbbit.http_log() WHERE kind = 'embed';
+----
+true
+
+query I
+SELECT position('thanks for the wonderful help' IN body) > 0
+   AND (length(body) - length(replace(body, 'please cancel the order', ''))) / length('please cancel the order') = 1
+FROM rvbbit.http_log() WHERE kind = 'embed';
+----
+true
+
+query I
+SELECT d.body
+FROM (SELECT rvbbit.embed('cancel my subscription')::FLOAT[32] AS embedding) q
+JOIN tickets d
+NEAREST 1 BY SIMILARITY array_cosine_similarity(q.embedding, d.embedding);
+----
+please cancel the order
+
+statement error
+SELECT rvbbit.embed_index('missing_table', 'body');
+----
+does not exist
+
+# Calling it again embeds nothing new and still reports the fallback.
+statement ok
+SELECT rvbbit.http_log_reset();
+
+query I
+SELECT contains(rvbbit.embed_index('tickets', 'body'), '0 rows embedded');
+----
+true
+
+query I
+SELECT count(*) FROM rvbbit.http_log() WHERE kind = 'embed';
+----
+0

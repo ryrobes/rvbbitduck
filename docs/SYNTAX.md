@@ -254,18 +254,26 @@ JOIN docs d
 NEAREST 1 BY SIMILARITY array_cosine_similarity(q.embedding, d.embedding);
 ```
 
-`array_cosine_similarity` wants `FLOAT[N]`, and so does an HNSW index. Cast when the list length is N:
+`array_cosine_similarity` wants `FLOAT[N]`, and so does an HNSW index. `rvbbit.embed_index` adds or fills that column. It embeds through `rvbbit.embed`, so the cache and the per-chunk dedupe still apply. When `vss` is loaded it also creates a cosine HNSW index. When `vss` is not loaded it says so and leaves search as a brute-force `NEAREST` join.
 
 ```sql
-ALTER TABLE docs ADD COLUMN embedding FLOAT[1024];
-UPDATE docs SET embedding = rvbbit.embed(text)::FLOAT[1024];
-
-INSTALL vss;
+INSTALL vss;   -- once
 LOAD vss;
-CREATE INDEX docs_hnsw ON docs USING HNSW (embedding) WITH (metric = 'cosine');
+SELECT rvbbit.embed_index('docs', 'body');
+-- without vss the same call fills docs.embedding and tells you search stays brute force
 ```
 
-vss is not part of this extension. CI checks the cast and the brute-force `NEAREST` join with the mock embedder. It does not load vss.
+`NEAREST` is rewritten to a lateral `ORDER BY ... LIMIT k`. `BY SIMILARITY` orders `array_cosine_similarity` descending, and the query vector is a column from the other side of the join. That plan stays a table scan. vss uses the HNSW index for a different shape: one ascending `ORDER BY array_cosine_distance(embedding, constant)` and a `LIMIT`, where `constant` is a `FLOAT[N]` literal of the index width. `rvbbit.embed` is volatile, so it is not that constant. Embed the query, then pass the list.
+
+```sql
+EXPLAIN
+SELECT body
+FROM docs
+ORDER BY array_cosine_distance(embedding, [/* 1024 floats */]::FLOAT[1024])
+LIMIT 5;
+```
+
+A plan that uses the index contains `HNSW_INDEX_SCAN`. A plan that does not is the brute-force scan. vss is not linked into this extension. CI runs the fallback and the brute-force `NEAREST` join. The HNSW file is skipped when vss is not loaded.
 
 With the grammar on, `a NEAR 'b'` is `rvbbit.similarity(a, 'b')`, and `a NEAR 'b' ABOVE 0.8` is that cosine compared with `0.8`. The function form does not need the grammar.
 

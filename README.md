@@ -203,6 +203,7 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 | `rvbbit_mcp_max_mutations` | `100` | MCP mutations allowed in one query. `lock_configuration` freezes it. |
 | `rvbbit_mcp_allow_in_txn` | `false` | Permit a mutation inside `BEGIN`. `lock_configuration` freezes it. |
 | `rvbbit_mcp_server_concurrency` | `4` | In-flight HTTP calls per MCP server. stdio stays at one. `lock_configuration` freezes it. |
+| `rvbbit_mcp_read_tools` | empty | JSON object of server name to tool globs, such as `{"gh":["read_*","list_*"]}`. A match forces a read. `lock_configuration` freezes it. |
 
 `rvbbit.cache_stats()`, `rvbbit.cache_purge()`, `rvbbit.cache_clear_memory()`, and `rvbbit.http_log()` inspect the engine. `mock_reset`, `mock_fail_next`, and `mock_noul` exist so tests can force a score or a 429 without a socket.
 
@@ -239,7 +240,11 @@ SELECT rvbbit.mcp_attach('gh', 'gh');
 SELECT rvbbit.mcp_text('gh', 'search', '{"q":"cancel"}');
 ```
 
-Stdio commands must be absolute paths listed in `rvbbit_mcp_allowed_commands`. Reads can be cached. Mutations are not, and they are refused inside an explicit transaction unless `rvbbit_mcp_allow_in_txn` is set. Leave `rvbbit_mcp_policy` empty only for a trusted local session. A front door should deny by default and then `SET lock_configuration = true`. Details and the catalog tables are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md). `FROM MCP` and a wrap helper that creates a macro per tool are a later phase.
+Stdio commands must be absolute paths listed in `rvbbit_mcp_allowed_commands`. A tool is a read when `rvbbit_mcp_read_tools` matches it, else when the secret's `MUTATE_TOOLS` does not and `READ_TOOLS` does, else when the server sent `readOnlyHint`. Those secret lists are a comma string, a JSON array, or a SQL list, and a mutate glob wins when both match. No hint means a mutation. `mcp_tools()` shows that choice in `mode` and `source` (`setting`, `secret`, `hint`, or `default`). Reads can be cached. Mutations are not, and they are refused inside an explicit transaction unless `rvbbit_mcp_allow_in_txn` is set.
+
+`mcp_rows` calls the tool once at bind and freezes the columns from that response. An array, or an object that holds one array, becomes columns. An object with no array, such as filesystem `list_directory`'s `{"content":"..."}`, is one row. Otherwise each content block is a row, unless a text block is a JSON array of objects. Details are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
+
+Leave `rvbbit_mcp_policy` empty only for a trusted local session. A front door should deny by default and then `SET lock_configuration = true`. `FROM MCP` and a wrap helper that creates a macro per tool are a later phase.
 
 ## Next
 

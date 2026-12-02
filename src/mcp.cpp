@@ -329,6 +329,7 @@ struct ToolInfo {
 	string description;
 	string input_schema;
 	bool read_only = false;
+	bool hint_set = false;
 	bool destructive = false;
 	bool idempotent = false;
 };
@@ -363,6 +364,8 @@ struct Server {
 	vector<string> args;
 	vector<std::pair<string, string>> env;
 	vector<std::pair<string, string>> headers;
+	vector<string> read_tools;
+	vector<string> mutate_tools;
 	int32_t concurrency = 4;
 	string protocol;
 	string session_id;
@@ -972,6 +975,7 @@ void LoadTools(Server &server, const Json &listed) {
 		if (auto annotations = tool.Find("annotations")) {
 			if (auto hint = annotations->Find("readOnlyHint"); hint && hint->IsBool()) {
 				info.read_only = hint->b;
+				info.hint_set = true;
 			}
 			if (auto hint = annotations->Find("destructiveHint"); hint && hint->IsBool()) {
 				info.destructive = hint->b;
@@ -1006,6 +1010,124 @@ void LoadResources(Server &server, const Json &listed) {
 		}
 		server.resources.push_back(std::move(info));
 	}
+}
+
+vector<string> ParseToolPatterns(const Value &value) {
+	vector<string> patterns;
+	if (value.IsNull()) {
+		return patterns;
+	}
+	auto add = [&](string text) {
+		text = Trim(text);
+		if (!text.empty()) {
+			patterns.push_back(std::move(text));
+		}
+	};
+	if (value.type().id() == LogicalTypeId::LIST) {
+		for (auto &child : ListValue::GetChildren(value)) {
+			if (!child.IsNull()) {
+				add(child.ToString());
+			}
+		}
+		return patterns;
+	}
+	auto text = Trim(value.ToString());
+	if (text.empty()) {
+		return patterns;
+	}
+	if (text.front() == '[') {
+		try {
+			auto parsed = Json::Parse(text);
+			if (parsed.IsArray()) {
+				for (auto &item : parsed.arr) {
+					if (item.IsString()) {
+						add(item.str);
+					}
+				}
+				return patterns;
+			}
+		} catch (const std::exception &) {
+		}
+		if (text.size() >= 2 && text.back() == ']') {
+			text = text.substr(1, text.size() - 2);
+		}
+	}
+	string current;
+	for (auto ch : text) {
+		if (ch == ',') {
+			add(current);
+			current.clear();
+		} else {
+			current.push_back(ch);
+		}
+	}
+	add(current);
+	return patterns;
+}
+
+bool PatternHit(const vector<string> &patterns, const string &tool) {
+	for (auto &pattern : patterns) {
+		if (MatchTool(pattern, tool)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+vector<string> SessionReadPatterns(ClientContext &context, const string &server) {
+	auto text = SettingText(context, "rvbbit_mcp_read_tools");
+	if (text.empty()) {
+		return {};
+	}
+	Json parsed;
+	try {
+		parsed = Json::Parse(text);
+	} catch (const std::exception &) {
+		throw InvalidInputException("rvbbit: rvbbit_mcp_read_tools must be a JSON object of server name to tool globs");
+	}
+	if (!parsed.IsObject()) {
+		throw InvalidInputException("rvbbit: rvbbit_mcp_read_tools must be a JSON object of server name to tool globs");
+	}
+	const Json *list = parsed.Find(server);
+	if (!list) {
+		list = parsed.Find("*");
+	}
+	vector<string> patterns;
+	if (!list || !list->IsArray()) {
+		return patterns;
+	}
+	for (auto &item : list->arr) {
+		if (item.IsString()) {
+			auto pattern = Trim(item.str);
+			if (!pattern.empty()) {
+				patterns.push_back(pattern);
+			}
+		}
+	}
+	return patterns;
+}
+
+struct ToolMode {
+	bool read = false;
+	string source = "default";
+};
+
+//! Session read globs win, then the secret's MUTATE_TOOLS, then READ_TOOLS, then the
+//! server hint. A tool with no hint and no override is a mutation.
+ToolMode ClassifyTool(ClientContext &context, const Server &server, const ToolInfo *info, const string &tool) {
+	if (PatternHit(SessionReadPatterns(context, server.name), tool)) {
+		return {true, "setting"};
+	}
+	if (PatternHit(server.mutate_tools, tool)) {
+		return {false, "secret"};
+	}
+	if (PatternHit(server.read_tools, tool)) {
+		return {true, "secret"};
+	}
+	if (info && info->hint_set) {
+		return {info->read_only, "hint"};
+	}
+	return {false, "default"};
 }
 
 string SecretText(const KeyValueSecret &secret, const char *key) {
@@ -1067,6 +1189,8 @@ void ReadSecret(ClientContext &context, Server &server, const string &secret_nam
 			                                                                        : entry_pair.second.Dump());
 		}
 	}
+	server.read_tools = ParseToolPatterns(secret.TryGetValue(Identifier("read_tools"), false));
+	server.mutate_tools = ParseToolPatterns(secret.TryGetValue(Identifier("mutate_tools"), false));
 	server.headers.clear();
 	auto headers = SecretText(secret, "headers");
 	if (!headers.empty()) {
@@ -1246,12 +1370,12 @@ CallOutcome Invoke(ClientContext &context, const string &server_name, const stri
 	RefuseExternal(context);
 	auto server = RequireServer(server_name);
 	EnsureConnected(*server, context);
-	const ToolInfo *info = nullptr;
+	ToolMode mode;
 	{
 		std::lock_guard<std::mutex> lock(server->mu);
-		info = FindTool(*server, tool);
+		mode = ClassifyTool(context, *server, FindTool(*server, tool), tool);
 	}
-	bool read_only = info && info->read_only;
+	bool read_only = mode.read;
 	if (!PolicyAllows(context, server_name, tool, !read_only)) {
 		throw InvalidInputException("rvbbit: MCP policy denies " + string(read_only ? "read" : "mutate") + " " +
 		                            server_name + "." + tool);
@@ -1439,30 +1563,189 @@ string TextOf(const string &json) {
 	return text;
 }
 
-Json StructuredRows(const Json &result) {
-	if (auto structured = result.Find("structuredContent")) {
-		if (structured->IsArray()) {
-			return *structured;
+string Cell(const Json &value) {
+	if (value.IsNull()) {
+		return "";
+	}
+	if (value.IsString()) {
+		return value.str;
+	}
+	if (value.IsBool()) {
+		return value.b ? "true" : "false";
+	}
+	return value.Dump();
+}
+
+struct RowTable {
+	vector<string> columns;
+	vector<vector<string>> rows;
+};
+
+void AddColumn(vector<string> &columns, identifier_set_t &seen, const string &name) {
+	if (seen.insert(Identifier(name)).second) {
+		columns.push_back(name);
+	}
+}
+
+RowTable FromObjects(const Json &array) {
+	RowTable table;
+	identifier_set_t seen;
+	for (auto &item : array.arr) {
+		if (!item.IsObject()) {
+			continue;
 		}
-		if (auto rows = structured->Find("rows"); rows && rows->IsArray()) {
-			return *rows;
+		for (auto &field : item.obj) {
+			AddColumn(table.columns, seen, field.first);
 		}
 	}
-	auto content = result.Find("content");
+	if (table.columns.empty()) {
+		table.columns.push_back("value");
+		for (auto &item : array.arr) {
+			if (!item.IsObject()) {
+				table.rows.push_back({Cell(item)});
+			}
+		}
+		return table;
+	}
+	for (auto &item : array.arr) {
+		if (!item.IsObject()) {
+			continue;
+		}
+		vector<string> row;
+		for (auto &column : table.columns) {
+			auto field = item.Find(column);
+			row.push_back(field ? Cell(*field) : "");
+		}
+		table.rows.push_back(std::move(row));
+	}
+	return table;
+}
+
+bool SoleArray(const Json &object, const Json *&out) {
+	const Json *found = nullptr;
+	int count = 0;
+	for (auto &field : object.obj) {
+		if (field.second.IsArray()) {
+			found = &field.second;
+			count++;
+		}
+	}
+	if (count != 1) {
+		return false;
+	}
+	out = found;
+	return true;
+}
+
+bool AllObjects(const Json &array) {
+	if (!array.IsArray() || array.arr.empty()) {
+		return false;
+	}
+	for (auto &item : array.arr) {
+		if (!item.IsObject()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+RowTable FromContent(const Json *content) {
+	RowTable table;
 	if (content && content->IsArray()) {
 		for (auto &part : content->arr) {
-			if (auto value = part.Find("text"); value && value->IsString()) {
-				try {
-					auto parsed = Json::Parse(value->str);
-					if (parsed.IsArray()) {
-						return parsed;
-					}
-				} catch (const std::exception &) {
+			auto text = part.Find("text");
+			if (!text || !text->IsString()) {
+				continue;
+			}
+			try {
+				auto parsed = Json::Parse(text->str);
+				if (AllObjects(parsed)) {
+					return FromObjects(parsed);
+				}
+			} catch (const std::exception &) {
+			}
+		}
+	}
+	bool mime = false;
+	bool uri = false;
+	if (content && content->IsArray()) {
+		for (auto &part : content->arr) {
+			if (part.Find("mimeType") || part.Find("mime_type")) {
+				mime = true;
+			}
+			if (part.Find("uri")) {
+				uri = true;
+			}
+		}
+	}
+	table.columns = {"idx", "type", "text"};
+	if (mime) {
+		table.columns.push_back("mime_type");
+	}
+	if (uri) {
+		table.columns.push_back("uri");
+	}
+	if (!content || !content->IsArray()) {
+		return table;
+	}
+	int idx = 0;
+	for (auto &part : content->arr) {
+		vector<string> row;
+		row.push_back(std::to_string(idx++));
+		auto type = part.Find("type");
+		row.push_back(type && type->IsString() ? type->str : "");
+		auto text = part.Find("text");
+		row.push_back(text && text->IsString() ? text->str : "");
+		if (mime) {
+			auto value = part.Find("mimeType");
+			if (!value) {
+				value = part.Find("mime_type");
+			}
+			row.push_back(value && value->IsString() ? value->str : "");
+		}
+		if (uri) {
+			auto value = part.Find("uri");
+			row.push_back(value && value->IsString() ? value->str : "");
+		}
+		table.rows.push_back(std::move(row));
+	}
+	return table;
+}
+
+//! Bind calls the tool once and freezes the columns from that response.
+RowTable BuildRows(const Json &result) {
+	if (auto structured = result.Find("structuredContent")) {
+		if (structured->IsArray()) {
+			return FromObjects(*structured);
+		}
+		if (structured->IsObject()) {
+			const Json *array = nullptr;
+			if (SoleArray(*structured, array)) {
+				return FromObjects(*array);
+			}
+			bool any_array = false;
+			for (auto &field : structured->obj) {
+				if (field.second.IsArray()) {
+					any_array = true;
+					break;
+				}
+			}
+			// Several arrays is not one table. Fall through to the content blocks.
+			if (!any_array) {
+				RowTable scalar;
+				vector<string> row;
+				for (auto &field : structured->obj) {
+					scalar.columns.push_back(field.first);
+					row.push_back(Cell(field.second));
+				}
+				if (!scalar.columns.empty()) {
+					scalar.rows.push_back(std::move(row));
+					return scalar;
 				}
 			}
 		}
 	}
-	return Json::Array();
+	return FromContent(result.Find("content"));
 }
 
 struct RowsData : public TableFunctionData {
@@ -1499,9 +1782,7 @@ void CallFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 			if (!server_ptr->connected) {
 				Connect(*server_ptr, context);
 			}
-			if (auto info = FindTool(*server_ptr, tool)) {
-				read_only = info->read_only;
-			}
+			read_only = ClassifyTool(context, *server_ptr, FindTool(*server_ptr, tool), tool).read;
 		}
 		if (read_only) {
 			auto found = reads.find(key);
@@ -1656,10 +1937,10 @@ void ServersScan(ClientContext &, TableFunctionInput &input, DataChunk &output) 
 
 unique_ptr<FunctionData> ToolsBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
                                    vector<Identifier> &names) {
-	names = {Identifier("name"),        Identifier("description"), Identifier("input_schema"), Identifier("read_only"),
-	         Identifier("destructive"), Identifier("idempotent")};
-	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	         LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN};
+	names = {Identifier("name"),     Identifier("description"), Identifier("input_schema"), Identifier("read_only"),
+	         Identifier("destructive"), Identifier("idempotent"), Identifier("mode"), Identifier("source")};
+	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN,
+	         LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	auto data = make_uniq<RowsData>();
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		return std::move(data);
@@ -1669,8 +1950,10 @@ unique_ptr<FunctionData> ToolsBind(ClientContext &context, TableFunctionBindInpu
 	std::lock_guard<std::mutex> lock(server->mu);
 	data->columns = {"name"};
 	for (auto &tool : server->tools) {
-		data->rows.push_back({tool.name, tool.description, tool.input_schema, tool.read_only ? "true" : "false",
-		                      tool.destructive ? "true" : "false", tool.idempotent ? "true" : "false"});
+		auto mode = ClassifyTool(context, *server, &tool, tool.name);
+		data->rows.push_back({tool.name, tool.description, tool.input_schema, mode.read ? "true" : "false",
+		                      tool.destructive ? "true" : "false", tool.idempotent ? "true" : "false",
+		                      mode.read ? "read" : "mutate", mode.source});
 	}
 	return std::move(data);
 }
@@ -1687,6 +1970,8 @@ void ToolsScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 		output.data[3].SetValue(count, Value::BOOLEAN(row[3] == "true"));
 		output.data[4].SetValue(count, Value::BOOLEAN(row[4] == "true"));
 		output.data[5].SetValue(count, Value::BOOLEAN(row[5] == "true"));
+		output.data[6].SetValue(count, Value(row[6]));
+		output.data[7].SetValue(count, Value(row[7]));
 		count++;
 	}
 	output.SetCardinalityUnsafe(count);
@@ -1784,52 +2069,24 @@ unique_ptr<FunctionData> McpRowsBind(ClientContext &context, TableFunctionBindIn
 	Value args = input.inputs.size() > 2 ? input.inputs[2] : Value(LogicalType::VARCHAR);
 	auto server = RequireServer(server_name);
 	EnsureConnected(*server, context);
-	const ToolInfo *info = nullptr;
+	ToolMode mode;
 	{
 		std::lock_guard<std::mutex> lock(server->mu);
-		info = FindTool(*server, tool);
+		mode = ClassifyTool(context, *server, FindTool(*server, tool), tool);
 	}
-	if (!info || !info->read_only) {
-		throw InvalidInputException("rvbbit.mcp_rows only unwraps tools with readOnlyHint true. Use rvbbit.mcp_call for mutations.");
+	if (!mode.read) {
+		throw InvalidInputException(
+		    "rvbbit.mcp_rows only unwraps read tools. Mark the tool readOnlyHint, or list it in READ_TOOLS or "
+		    "rvbbit_mcp_read_tools. Use rvbbit.mcp_call for mutations.");
 	}
 	auto outcome = Invoke(context, server_name, tool, args, "");
-	auto rows = StructuredRows(Json::Parse(outcome.json));
-	identifier_set_t keys;
-	vector<string> columns;
-	if (rows.IsArray()) {
-		for (auto &item : rows.arr) {
-			if (!item.IsObject()) {
-				continue;
-			}
-			for (auto &field : item.obj) {
-				if (keys.insert(Identifier(field.first)).second) {
-					columns.push_back(field.first);
-				}
-			}
-		}
-	}
-	if (columns.empty()) {
-		columns.push_back("value");
-	}
-	for (auto &column : columns) {
+	auto table = BuildRows(Json::Parse(outcome.json));
+	for (auto &column : table.columns) {
 		names.push_back(Identifier(column));
 		types.push_back(LogicalType::VARCHAR);
 	}
-	if (rows.IsArray()) {
-		for (auto &item : rows.arr) {
-			vector<string> row;
-			for (auto &column : columns) {
-				if (column == "value" && !item.IsObject()) {
-					row.push_back(item.Dump());
-					continue;
-				}
-				auto field = item.IsObject() ? item.Find(column) : nullptr;
-				row.push_back(!field || field->IsNull() ? "" : field->IsString() ? field->str : field->Dump());
-			}
-			data->rows.push_back(std::move(row));
-		}
-	}
-	data->columns = std::move(columns);
+	data->columns = table.columns;
+	data->rows = std::move(table.rows);
 	return std::move(data);
 }
 

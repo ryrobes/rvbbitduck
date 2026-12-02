@@ -103,6 +103,8 @@ unique_ptr<BaseSecret> CreateMcpSecret(ClientContext &, CreateSecretInput &input
 	secret->TrySetValue("args", input);
 	secret->TrySetValue("env", input);
 	secret->TrySetValue("headers", input);
+	secret->TrySetValue("read_tools", input);
+	secret->TrySetValue("mutate_tools", input);
 	secret->redact_keys.insert(Identifier("token"));
 	secret->redact_keys.insert(Identifier("key"));
 	secret->redact_keys.insert(Identifier("env"));
@@ -166,6 +168,8 @@ void RegisterSecret(ExtensionLoader &loader) {
 	mcp.named_parameters["args"] = LogicalType::LIST(LogicalType::VARCHAR);
 	mcp.named_parameters["env"] = LogicalType::VARCHAR;
 	mcp.named_parameters["headers"] = LogicalType::VARCHAR;
+	mcp.named_parameters["read_tools"] = LogicalType::VARCHAR;
+	mcp.named_parameters["mutate_tools"] = LogicalType::VARCHAR;
 	loader.RegisterFunction(mcp);
 }
 
@@ -560,6 +564,11 @@ void LoadInternal(ExtensionLoader &loader) {
 	                          "In-flight HTTP MCP calls per attached server. stdio stays at one. Locked by "
 	                          "lock_configuration.",
 	                          LogicalType::INTEGER, Value::INTEGER(4));
+	config.AddExtensionOption(
+	    Identifier("rvbbit_mcp_read_tools"),
+	    "JSON object of server name to tool globs, such as {\"gh\":[\"read_*\"]}. A match forces that tool to be a "
+	    "read, ahead of the secret and the server hint. Locked by lock_configuration.",
+	    LogicalType::VARCHAR, Value(""));
 
 	rvbbit::RegisterSecret(loader);
 	rvbbit::RegisterSupport(loader);

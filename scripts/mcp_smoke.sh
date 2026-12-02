@@ -305,5 +305,117 @@ if [ "$STATUS" -eq 0 ]; then
   exit 1
 fi
 echo "$LOCKED2" | grep -q "locked"
+set +e
+LOCKED_READ="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_mcp_read_tools='{\"gh\":[\"read_*\"]}';
+SET lock_configuration=true;
+SET rvbbit_mcp_read_tools='{}';
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "lock_configuration did not freeze rvbbit_mcp_read_tools:" >&2
+  echo "$LOCKED_READ" >&2
+  exit 1
+fi
+echo "$LOCKED_READ" | grep -q "locked"
+
+echo "unmarked tools are mutations until listed"
+set +e
+UNMARKED="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'http://127.0.0.1:${PORT}/', TOKEN 'sk-mcp-secret');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SELECT mode || '|' || source FROM rvbbit.mcp_tools('gh') WHERE name = 'list_directory';
+SELECT * FROM rvbbit.mcp_rows('gh', 'list_directory', '{}');
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "unmarked list_directory was treated as a read:" >&2
+  echo "$UNMARKED" >&2
+  exit 1
+fi
+echo "$UNMARKED" | grep -q "mutate|default"
+echo "$UNMARKED" | grep -q "READ_TOOLS"
+
+echo "row shapes, secret globs, and the session read override"
+SHAPES="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+CREATE SECRET shapes (
+    TYPE rvbbit_mcp,
+    TRANSPORT 'http',
+    URL 'http://127.0.0.1:${PORT}/',
+    TOKEN 'sk-mcp-secret',
+    READ_TOOLS 'list_*,no_hint',
+    MUTATE_TOOLS 'echo,plain_write'
+);
+SELECT rvbbit.mcp_attach('shapes', 'shapes');
+SELECT content FROM rvbbit.mcp_rows('shapes', 'list_directory', '{}');
+SELECT id FROM rvbbit.mcp_rows('shapes', 'bundle', '{}');
+SELECT name FROM rvbbit.mcp_rows('shapes', 'files', '{}');
+SELECT idx || '|' || type || '|' || text || '|' || coalesce(mime_type, '') || '|' || coalesce(uri, '')
+FROM rvbbit.mcp_rows('shapes', 'blocks', '{}')
+ORDER BY idx;
+SELECT name FROM rvbbit.mcp_rows('shapes', 'text_table', '{}') ORDER BY name;
+SELECT value FROM rvbbit.mcp_rows('shapes', 'numbers', '{}') ORDER BY value;
+SELECT 'empty-rows:' || count(*)::VARCHAR FROM rvbbit.mcp_rows('shapes', 'empty_list', '{}');
+SELECT text FROM rvbbit.mcp_rows('shapes', 'two_lists', '{}');
+CREATE SECRET listed (
+    TYPE rvbbit_mcp,
+    TRANSPORT 'http',
+    URL 'http://127.0.0.1:${PORT}/',
+    READ_TOOLS ['list_*']
+);
+SELECT rvbbit.mcp_attach('listed', 'listed');
+SELECT 'listed-mode:' || mode || '|' || source FROM rvbbit.mcp_tools('listed') WHERE name = 'list_directory';
+SELECT name || '|' || mode || '|' || source
+FROM rvbbit.mcp_tools('shapes')
+WHERE name IN ('echo', 'write_note', 'list_directory', 'plain_write')
+ORDER BY name;
+SET rvbbit_mcp_read_tools='{\"shapes\":[\"plain_write\"]}';
+SELECT mode || '|' || source FROM rvbbit.mcp_tools('shapes') WHERE name = 'plain_write';
+SELECT rvbbit.mcp_text('shapes', 'plain_write', '{}');
+SELECT rvbbit.mcp_text('shapes', 'plain_write', '{}');
+SELECT 'plain-cache:' || count(*)::VARCHAR FROM rvbbit.mcp_calls() WHERE tool = 'plain_write' AND cache_hit;
+SET rvbbit_mcp_read_tools='{\"other\":[\"plain_write\"],\"*\":[\"echo\"]}';
+SELECT 'star-echo:' || mode || '|' || source FROM rvbbit.mcp_tools('shapes') WHERE name = 'echo';
+SELECT 'star-plain:' || mode || '|' || source FROM rvbbit.mcp_tools('shapes') WHERE name = 'plain_write';
+")"
+echo "$SHAPES"
+python3 - "$SHAPES" <<'PY'
+import sys
+text = sys.argv[1]
+need = [
+    "[DIR] docs",
+    "row-7",
+    "readme",
+    "0|text|hello||",
+    "1|resource|body|text/plain|file://a",
+    "alpha",
+    "beta",
+    "num-one",
+    "num-two",
+    "empty-rows:0",
+    "fell-through",
+    "listed-mode:read|secret",
+    "echo|mutate|secret",
+    "list_directory|read|secret",
+    "plain_write|mutate|secret",
+    "write_note|mutate|hint",
+    "read|setting",
+    "wrote-plain",
+    "plain-cache:1",
+    "star-echo:read|setting",
+    "star-plain:mutate|secret",
+]
+for token in need:
+    if token not in text:
+        raise SystemExit(f"missing {token!r}\n{text}")
+print("row shapes ok")
+PY
 
 echo "mcp smoke passed"

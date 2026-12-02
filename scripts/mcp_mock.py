@@ -38,6 +38,58 @@ TOOLS = [
         "inputSchema": {"type": "object"},
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
     },
+    {
+        "name": "list_directory",
+        "description": "Filesystem-shaped listing with no readOnlyHint",
+        "inputSchema": {"type": "object"},
+    },
+    {
+        "name": "bundle",
+        "description": "One array field inside structuredContent",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "files",
+        "description": "A differently named array field",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "blocks",
+        "description": "Content blocks and no structuredContent",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "text_table",
+        "description": "A text block that is a JSON array of objects",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "plain_write",
+        "description": "Unmarked tool forced to a mutation",
+        "inputSchema": {"type": "object"},
+    },
+    {
+        "name": "numbers",
+        "description": "An array of scalars",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "empty_list",
+        "description": "An empty structured array",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "two_lists",
+        "description": "Two arrays, so the content blocks are the rows",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
 ]
 
 
@@ -88,6 +140,66 @@ def handle(request, session_header):
             return result(
                 rpc_id,
                 {"content": [{"type": "text", "text": "wrote " + str(arguments.get("text", ""))}], "isError": False},
+            )
+        if name == "list_directory":
+            return result(
+                rpc_id,
+                {
+                    "content": [{"type": "text", "text": "[DIR] docs"}],
+                    "isError": False,
+                    "structuredContent": {"content": "[DIR] docs"},
+                },
+            )
+        if name == "bundle":
+            return result(
+                rpc_id,
+                {"content": [{"type": "text", "text": "row-7"}], "isError": False, "structuredContent": {"rows": [{"id": "row-7"}]}},
+            )
+        if name == "files":
+            return result(
+                rpc_id,
+                {
+                    "content": [{"type": "text", "text": "readme"}],
+                    "isError": False,
+                    "structuredContent": {"files": [{"name": "readme"}]},
+                },
+            )
+        if name == "blocks":
+            return result(
+                rpc_id,
+                {
+                    "content": [
+                        {"type": "text", "text": "hello"},
+                        {"type": "resource", "text": "body", "uri": "file://a", "mimeType": "text/plain"},
+                    ],
+                    "isError": False,
+                },
+            )
+        if name == "text_table":
+            return result(
+                rpc_id,
+                {
+                    "content": [{"type": "text", "text": '[{"name":"alpha"},{"name":"beta"}]'}],
+                    "isError": False,
+                },
+            )
+        if name == "plain_write":
+            return result(rpc_id, {"content": [{"type": "text", "text": "wrote-plain"}], "isError": False})
+        if name == "numbers":
+            return result(
+                rpc_id,
+                {"content": [{"type": "text", "text": "num-one"}], "isError": False, "structuredContent": ["num-one", "num-two"]},
+            )
+        if name == "empty_list":
+            return result(rpc_id, {"content": [], "isError": False, "structuredContent": []})
+        if name == "two_lists":
+            return result(
+                rpc_id,
+                {
+                    "content": [{"type": "text", "text": "fell-through"}],
+                    "isError": False,
+                    "structuredContent": {"note": "keep", "left": [1], "right": [2]},
+                },
             )
         if name == "echo":
             message = str(arguments.get("message", ""))

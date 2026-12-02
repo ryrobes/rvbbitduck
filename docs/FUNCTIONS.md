@@ -426,10 +426,19 @@ Phase 1 is SQL only. There is no agent loop. Names stay in the `rvbbit` schema s
 Connects a `rvbbit_mcp` secret and initializes the server.
 
 ```sql
-CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'https://example.test/mcp', TOKEN '...');
+CREATE SECRET gh (
+    TYPE rvbbit_mcp,
+    TRANSPORT 'http',
+    URL 'https://example.test/mcp',
+    TOKEN '...',
+    READ_TOOLS 'read_*,list_*',
+    MUTATE_TOOLS 'delete_*'
+);
 SELECT rvbbit.mcp_attach('gh', 'gh');
 -- attached gh (http, 2025-03-26, 4 tools)
 ```
+
+`READ_TOOLS` and `MUTATE_TOOLS` also accept a JSON array, `'["read_*","list_*"]'`, or a SQL list, `['read_*', 'list_*']`. A tool with no `readOnlyHint` stays a mutation until one of these lists, or `rvbbit_mcp_read_tools`, names it. A `*` key in that setting applies to every server that has no entry of its own.
 
 Stdio secrets use an absolute `COMMAND`, a list `ARGS`, and a JSON `ENV`. The command must be listed exactly in `rvbbit_mcp_allowed_commands`. One child stays up and is restarted after a crash.
 
@@ -443,9 +452,16 @@ Refreshes the tool list and returns server info.
 
 ### `rvbbit.mcp_servers() → TABLE(name VARCHAR, secret_name VARCHAR, transport VARCHAR, endpoint VARCHAR, protocol VARCHAR, connected BOOLEAN, tool_count BIGINT)`
 
-### `rvbbit.mcp_tools(server VARCHAR) → TABLE(name VARCHAR, description VARCHAR, input_schema VARCHAR, read_only BOOLEAN, destructive BOOLEAN, idempotent BOOLEAN)`
+### `rvbbit.mcp_tools(server VARCHAR) → TABLE(name VARCHAR, description VARCHAR, input_schema VARCHAR, read_only BOOLEAN, destructive BOOLEAN, idempotent BOOLEAN, mode VARCHAR, source VARCHAR)`
 
-`read_only` is the tool's `readOnlyHint`.
+`mode` is the effective `read` or `mutate`. `read_only` is that same choice as a boolean. `source` says where it came from:
+
+1. `setting`, when the tool matches `rvbbit_mcp_read_tools`. That forces a read.
+2. `secret`, when it matches the secret's `MUTATE_TOOLS`, or else `READ_TOOLS`. A mutate glob wins if both match.
+3. `hint`, when the server sent `readOnlyHint`.
+4. `default`, when the server sent no hint. That is a mutation.
+
+Globs are exact names or a trailing `*`, as in `read_*`. `READ_TOOLS` and `MUTATE_TOOLS` are a comma string, a JSON array, or a SQL list. `rvbbit_mcp_read_tools` is a JSON object of server name to globs, and `lock_configuration` freezes it. The policy JSON still applies after this choice.
 
 ### `rvbbit.mcp_resources(server VARCHAR) → TABLE(uri VARCHAR, name VARCHAR, description VARCHAR, mime_type VARCHAR)`
 
@@ -463,9 +479,17 @@ The text parts of that result.
 
 ### `rvbbit.mcp_rows(server VARCHAR, tool VARCHAR, args ANY) → TABLE(...)`
 
-Unwraps a read-only tool's structured list into columns. Mutations are rejected here. Use `mcp_call` for those.
+Unwraps a read tool into columns. The tool is called once at bind, and that response freezes the columns and the rows for the scan. A mutation is rejected. Use `mcp_call` for those.
 
-Reads (`readOnlyHint` true) are cached, deduped inside a chunk, and retried. Mutations are never cached, deduped, or retried. `rvbbit_mcp_max_mutations` (default 100) caps them per query. Inside `BEGIN`, a mutation errors unless `rvbbit_mcp_allow_in_txn` is true.
+The bind picks a shape in this order:
+
+1. `structuredContent` is an array, or an object with exactly one array field (any name, including `rows`). Object elements become columns. An array of scalars becomes one `value` column. An empty array has no keys, so the column is `value` and there are no rows. Sibling fields next to that one array are not columns.
+2. `structuredContent` is an object with no array field. One row, and each field is a column. A nested object is its JSON text. `@modelcontextprotocol/server-filesystem` `list_directory` is this shape: `{"content":"[DIR] docs"}`.
+3. Otherwise the `content` blocks are used. That includes an object that holds more than one array. A text block whose text parses as a non-empty JSON array of objects is expanded into those columns. The first such block wins. If none do, there is one row per block, with `idx`, `type`, and `text`, plus `mime_type` and `uri` when any block in that response has them.
+
+The probe is the bind call. A later scan does not call the tool again, so a tool whose shape depends on its arguments keeps the columns from the arguments used at bind.
+
+A read is cached, deduped inside a chunk, and retried. A mutation is never cached, deduped, or retried. `rvbbit_mcp_max_mutations` (default 100) caps mutations per query. Inside `BEGIN`, a mutation errors unless `rvbbit_mcp_allow_in_txn` is true.
 
 Empty `rvbbit_mcp_policy` allows every attached tool. That is the trusted-local model: you trust the SQL session, and the stdio allow-list is the process boundary. A front door such as Quack should set a deny-by-default policy, then `SET lock_configuration = true` so the query cannot widen it:
 

@@ -419,7 +419,7 @@ SET rvbbit_decision_model = 'http://192.168.1.50:8000/jev-local';
 
 ## MCP
 
-Phase 1 is SQL only. There is no agent loop. Names stay in the `rvbbit` schema so this extension can load beside duckdb_mcp. It does not register `ATTACH ... (TYPE mcp)` or `mcp_call_tool`. A later phase can add a wrap helper and `FROM MCP` / `CALL MCP` grammar on these same names.
+There is no agent loop, gateway, or OAuth. Names stay in the `rvbbit` schema so this extension can load beside duckdb_mcp. It does not register `ATTACH ... (TYPE mcp)` or `mcp_call_tool`. Macros from `mcp_wrap` live in their own schema, `mcp_<server>` unless you pass another. `FROM MCP` and `CALL MCP` are grammar, off until `SET active_grammar_extensions = ['rvbbit']`.
 
 ### `rvbbit.mcp_attach(name VARCHAR, secret VARCHAR) → VARCHAR`
 
@@ -504,6 +504,49 @@ SET lock_configuration = true;
 ```
 
 `deny` blocks even when `default` is allow. A server key replaces `*`. A tool pattern may end in `*`. `enable_external_access = false` refuses every MCP call. Attached server names can be stored in `rvbbit_cache_path`. The secret is not copied there.
+
+### `rvbbit.mcp_wrap(server VARCHAR, tool_glob VARCHAR = NULL, schema VARCHAR = NULL) → TABLE(schema VARCHAR, name VARCHAR, kind VARCHAR, tool VARCHAR, mode VARCHAR, arguments VARCHAR)`
+
+Creates one scalar macro per tool, and a table macro as well when the tool is a read at wrap time. `tool_glob` empty means every tool. `schema` defaults to `mcp_<server>`, with other characters turned into `_`. Calling it again replaces macros of the same name.
+
+Required JSON-schema properties are positional parameters. The rest are named parameters defaulting to NULL, and a NULL is left out of the argument object. JSON `string` is `VARCHAR`, `integer` is `BIGINT`, `number` is `DOUBLE`, `boolean` is `BOOLEAN`, and an array of those is a list. An object with properties is a `STRUCT`. Anything else is `VARCHAR`.
+
+A read's scalar macro calls `mcp_text`. A mutation's calls `mcp_call`. A read's table macro calls `mcp_rows`. The mode and the policy are applied when the macro runs, not when it is created. Re-wrap after a mode change if you want the other macro shape.
+
+```sql
+SELECT * FROM rvbbit.mcp_wrap('gh');
+SELECT * FROM rvbbit.mcp_wrap('gh', 'read_*', schema := 'gh_tools');
+SELECT mcp_gh.search('cancel', limit := 5);
+SELECT * FROM mcp_gh.list_directory('.');
+```
+
+### `rvbbit.mcp_unwrap(server VARCHAR, schema VARCHAR = NULL) → TABLE(schema VARCHAR, name VARCHAR, kind VARCHAR)`
+
+Drops every scalar and table macro in that schema. The schema itself stays.
+
+### `rvbbit.mcp_args(key VARCHAR, value ANY, ...) → VARCHAR`
+
+Builds the JSON object the macros pass as tool arguments. A NULL value is omitted. Numbers and booleans stay JSON numbers and booleans. Lists and structs become arrays and objects.
+
+### `rvbbit.mcp_is_error(result VARCHAR) → BOOLEAN`
+
+True when that JSON has `"isError": true`. `CALL MCP` uses it for the `is_error` column.
+
+### Grammar
+
+Off until `SET active_grammar_extensions = ['rvbbit']`. Both forms name an attached server and a tool that `tools/list` returned. An unknown server or tool is a parser error.
+
+```sql
+SELECT * FROM MCP gh.list_directory(path := '.');
+SELECT * FROM MCP gh.echo('{"message":"hi"}') AS e;
+SELECT * FROM tickets t JOIN MCP gh.echo(message := 'hi') e ON e.message = t.body;
+CALL MCP gh.write_note(text := 'one') WITH IDEMPOTENCY 'idem-9';
+CALL MCP gh.write_note(text := 'one', idempotency_key := 'idem-9');
+```
+
+`FROM MCP` desugars to `mcp_rows`. Arguments are named `name := value`, or one positional JSON string. They are fixed when the statement is bound, so a lateral reference to another table's column is rejected. A join on the result columns is a normal join.
+
+`CALL MCP` desugars to one `mcp_call` and returns `result` and `is_error`. `WITH IDEMPOTENCY 'key'` and `idempotency_key := 'key'` are the same argument. The key is logged and sent as `_meta.idempotencyKey`.
 
 ## Settings and the secret
 

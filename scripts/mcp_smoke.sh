@@ -418,4 +418,182 @@ for token in need:
 print("row shapes ok")
 PY
 
+echo "grammar is off until the extension is named"
+set +e
+GRAMMAR_OFF="$(run_sql "
+LOAD rvbbit;
+SELECT * FROM MCP missing.echo();
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "FROM MCP parsed while the grammar was off:" >&2
+  echo "$GRAMMAR_OFF" >&2
+  exit 1
+fi
+echo "$GRAMMAR_OFF" | grep -q "Parser Error"
+
+echo "wrap, grammar, joins, and CALL MCP"
+PHASE2="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+SET active_grammar_extensions=['rvbbit'];
+CREATE SECRET gh (
+    TYPE rvbbit_mcp,
+    TRANSPORT 'http',
+    URL 'http://127.0.0.1:${PORT}/',
+    TOKEN 'sk-mcp-secret'
+);
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SELECT kind || '|' || name || '|' || arguments
+FROM rvbbit.mcp_wrap('gh')
+WHERE name = 'typed' AND kind = 'scalar';
+SELECT mcp_gh.typed('hello', 3) AS short_typed;
+SELECT mcp_gh.typed('hello', 3, score := 1.5, flag := true, tags := ['a','b']) AS full_typed;
+SELECT message FROM mcp_gh.echo('row') AS echoed;
+SELECT message FROM MCP gh.echo(message := 'gram') AS named_grammar;
+SELECT message FROM MCP gh.echo('{\"message\":\"pos\"}') AS positional_grammar;
+CREATE TABLE msgs(body VARCHAR);
+INSERT INTO msgs VALUES ('hi'), ('yo');
+SELECT m.body || '|' || e.message
+FROM msgs m
+JOIN MCP gh.echo(message := 'hi') e ON e.message = m.body;
+CALL MCP gh.write_note(text := 'one') WITH IDEMPOTENCY 'idem-9';
+CALL MCP gh.write_note(text := 'two', idempotency_key := 'idem-2');
+SELECT idempotency_key FROM rvbbit.mcp_calls() WHERE tool = 'write_note' ORDER BY seq;
+SELECT kind FROM rvbbit.mcp_unwrap('gh') WHERE name = 'echo' ORDER BY kind;
+SELECT * FROM rvbbit.mcp_wrap('gh', 'echo');
+SELECT mcp_gh.echo('again') AS rewrapped;
+")"
+echo "$PHASE2"
+python3 - "$PHASE2" <<'PY'
+import sys
+text = sys.argv[1]
+need = [
+    "label VARCHAR, count BIGINT, score DOUBLE := NULL, flag BOOLEAN := NULL, tags VARCHAR[] := NULL, note VARCHAR := NULL",
+    'typed:{"count":3,"label":"hello"}',
+    'typed:{"count":3,"flag":true,"label":"hello","score":1.5,"tags":["a","b"]}',
+    "row",
+    "gram",
+    "pos",
+    "hi|hi",
+    "idem-9",
+    "idem-2",
+    "again",
+    '"isError":false',
+]
+for token in need:
+    if token not in text:
+        raise SystemExit(f"missing {token!r}\n{text}")
+print("phase 2 ok")
+PY
+
+set +e
+LATERAL="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+SET active_grammar_extensions=['rvbbit'];
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'http://127.0.0.1:${PORT}/', TOKEN 'sk-mcp-secret');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+CREATE TABLE msgs(body VARCHAR);
+INSERT INTO msgs VALUES ('hi');
+SELECT * FROM msgs m, LATERAL MCP gh.echo(message := m.body) e;
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "lateral column reference was accepted:" >&2
+  echo "$LATERAL" >&2
+  exit 1
+fi
+echo "$LATERAL" | grep -q "does not support lateral"
+
+set +e
+UNKNOWN="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+SET active_grammar_extensions=['rvbbit'];
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'http://127.0.0.1:${PORT}/', TOKEN 'sk-mcp-secret');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SELECT * FROM MCP gh.missing_tool();
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "unknown tool was accepted:" >&2
+  echo "$UNKNOWN" >&2
+  exit 1
+fi
+echo "$UNKNOWN" | grep -q "unknown MCP tool"
+
+set +e
+POLICY="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+SET active_grammar_extensions=['rvbbit'];
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'http://127.0.0.1:${PORT}/', TOKEN 'sk-mcp-secret');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SELECT * FROM rvbbit.mcp_wrap('gh', 'echo');
+SELECT * FROM rvbbit.mcp_wrap('gh', 'write_note');
+SET rvbbit_mcp_policy='{\"default\":\"deny\",\"read\":{\"gh\":[\"typed\"]},\"mutate\":{\"gh\":[]}}';
+SELECT mcp_gh.echo('nope');
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "policy allowed a wrapped read:" >&2
+  echo "$POLICY" >&2
+  exit 1
+fi
+echo "$POLICY" | grep -q "policy denies"
+
+set +e
+POLICY_GRAMMAR="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+SET active_grammar_extensions=['rvbbit'];
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'http://127.0.0.1:${PORT}/', TOKEN 'sk-mcp-secret');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SET rvbbit_mcp_policy='{\"default\":\"deny\",\"read\":{\"gh\":[]},\"mutate\":{\"gh\":[]}}';
+CALL MCP gh.write_note(text := 'nope');
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "policy allowed CALL MCP:" >&2
+  echo "$POLICY_GRAMMAR" >&2
+  exit 1
+fi
+echo "$POLICY_GRAMMAR" | grep -q "policy denies"
+
+set +e
+POLICY_FROM="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+SET active_grammar_extensions=['rvbbit'];
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'http://127.0.0.1:${PORT}/', TOKEN 'sk-mcp-secret');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SET rvbbit_mcp_policy='{\"default\":\"deny\",\"read\":{\"gh\":[]},\"mutate\":{\"gh\":[]}}';
+SELECT * FROM MCP gh.echo(message := 'nope');
+" 2>&1)"
+STATUS=$?
+set -e
+if [ "$STATUS" -eq 0 ]; then
+  echo "policy allowed FROM MCP:" >&2
+  echo "$POLICY_FROM" >&2
+  exit 1
+fi
+echo "$POLICY_FROM" | grep -q "policy denies"
+
+echo "stdio wrap"
+STDIO_WRAP="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_mcp_allowed_commands='${PYTHON}';
+CREATE SECRET fs (TYPE rvbbit_mcp, TRANSPORT 'stdio', COMMAND '${PYTHON}', ARGS ['${MOCK}', '--stdio']);
+SELECT rvbbit.mcp_attach('fs', 'fs');
+SELECT * FROM rvbbit.mcp_wrap('fs', 'echo');
+SELECT mcp_fs.echo('stdio-wrap') AS echoed;
+")"
+echo "$STDIO_WRAP" | grep -q "stdio-wrap"
+
 echo "mcp smoke passed"

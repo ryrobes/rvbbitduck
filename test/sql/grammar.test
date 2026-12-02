@@ -158,3 +158,27 @@ statement error
 SELECT 'please cancel the appointment' MEANS 'wants to cancel';
 ----
 Parser Error
+
+# MCP grammar stays off with the extension.
+statement error
+SELECT * FROM MCP missing.echo();
+----
+Parser Error
+
+statement error
+CALL MCP missing.write_note();
+----
+Parser Error
+
+statement ok
+SET active_grammar_extensions = ['rvbbit'];
+
+statement error
+SELECT * FROM MCP missing.echo();
+----
+unknown MCP server
+
+statement error
+CALL MCP missing.write_note(text := 'x') WITH IDEMPOTENCY 'k';
+----
+unknown MCP server

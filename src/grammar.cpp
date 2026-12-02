@@ -8,9 +8,13 @@
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/peg/transformer/parse_result.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
+#include "duckdb/common/exception/parser_exception.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 
 #include <cctype>
 
@@ -273,16 +277,213 @@ arena_ptr<TransformProcess> Start(PEGTransformer &transformer, ParseResult &pars
 	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, finalize);
 }
 
+struct McpParsedArg {
+	string name;
+	unique_ptr<ParsedExpression> expr;
+};
+
+void CollectMcpArgs(PEGTransformer &transformer, ParseResult &node, vector<McpParsedArg> &out) {
+	auto &inner = Unwrap(node);
+	if (inner.type == ParseResultType::OPTIONAL) {
+		auto &optional = inner.Cast<OptionalParseResult>();
+		if (optional.HasResult()) {
+			CollectMcpArgs(transformer, optional.GetResult(), out);
+		}
+		return;
+	}
+	if (inner.type == ParseResultType::REPEAT) {
+		for (auto &child : inner.Cast<RepeatParseResult>().GetChildren()) {
+			CollectMcpArgs(transformer, child.get(), out);
+		}
+		return;
+	}
+	if (inner.type == ParseResultType::KEYWORD || inner.type == ParseResultType::OPERATOR) {
+		return;
+	}
+	if (inner.type != ParseResultType::LIST) {
+		McpParsedArg arg;
+		arg.expr = AsExpression(transformer, inner);
+		out.push_back(std::move(arg));
+		return;
+	}
+	auto &list = inner.Cast<ListParseResult>();
+	auto name = list.Name();
+	if (name == "NamedFunctionArgument" && list.GetChildren().size() >= 3) {
+		McpParsedArg arg;
+		arg.name = AsIdentifier(list.GetChild(0));
+		arg.expr = AsExpression(transformer, list.GetChild(2));
+		out.push_back(std::move(arg));
+		return;
+	}
+	if (name == "FunctionArgument" || name == "PositionalFunctionArgument" || name == "List" || name.empty()) {
+		for (idx_t i = 0; i < list.GetChildren().size(); i++) {
+			CollectMcpArgs(transformer, list.GetChild(i), out);
+		}
+		return;
+	}
+	McpParsedArg arg;
+	arg.expr = AsExpression(transformer, inner);
+	out.push_back(std::move(arg));
+}
+
+unique_ptr<ParsedExpression> McpJsonArgs(PEGTransformer &transformer, ParseResult &args_node, string &idempotency_name,
+                                         unique_ptr<ParsedExpression> &idempotency) {
+	vector<McpParsedArg> args;
+	CollectMcpArgs(transformer, args_node, args);
+	vector<McpParsedArg> fields;
+	for (auto &arg : args) {
+		if (Lower(arg.name) == "idempotency_key") {
+			if (idempotency) {
+				throw ParserException("CALL MCP idempotency_key was given twice");
+			}
+			idempotency_name = "arg";
+			idempotency = std::move(arg.expr);
+			continue;
+		}
+		fields.push_back(std::move(arg));
+	}
+	if (fields.empty()) {
+		return ConstantExpression::String("{}");
+	}
+	if (fields.size() == 1 && fields[0].name.empty()) {
+		return std::move(fields[0].expr);
+	}
+	for (auto &field : fields) {
+		if (field.name.empty()) {
+			throw ParserException(
+			    "MCP arguments are named (name := value) or a single JSON string. A positional value cannot mix with named arguments");
+		}
+	}
+	vector<unique_ptr<ParsedExpression>> pairs;
+	for (auto &field : fields) {
+		pairs.push_back(ConstantExpression::String(field.name));
+		pairs.push_back(std::move(field.expr));
+	}
+	return Call("mcp_args", std::move(pairs));
+}
+
+void RequireMcp(const string &server, const string &tool) {
+	string error;
+	if (!McpResolveTool(server, tool, error)) {
+		throw ParserException(error);
+	}
+}
+
+string McpAlias(ParseResult &node) {
+	auto &inner = Unwrap(node);
+	if (inner.type == ParseResultType::OPTIONAL) {
+		auto &optional = inner.Cast<OptionalParseResult>();
+		if (!optional.HasResult()) {
+			return "";
+		}
+		return McpAlias(optional.GetResult());
+	}
+	if (inner.type == ParseResultType::IDENTIFIER) {
+		return inner.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
+	}
+	if (inner.type == ParseResultType::LIST) {
+		auto &list = inner.Cast<ListParseResult>();
+		for (idx_t i = list.GetChildren().size(); i-- > 0;) {
+			auto &child = Unwrap(list.GetChild(i));
+			if (child.type == ParseResultType::IDENTIFIER) {
+				return child.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
+			}
+		}
+	}
+	BadShape(node, "MCP alias");
+}
+
+arena_ptr<TransformResultValue> FinalizeMcpTable(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	if (list.GetChildren().size() < 6) {
+		BadShape(parse_result, "FROM MCP");
+	}
+	auto server = AsIdentifier(list.GetChild(2));
+	auto tool = AsIdentifier(list.GetChild(4));
+	RequireMcp(server, tool);
+	string ignored;
+	unique_ptr<ParsedExpression> ignored_key;
+	auto json = McpJsonArgs(transformer, list.GetChild(6), ignored, ignored_key);
+	if (ignored_key) {
+		throw ParserException("idempotency_key is only valid on CALL MCP");
+	}
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(server));
+	args.push_back(ConstantExpression::String(tool));
+	args.push_back(std::move(json));
+	auto ref = make_uniq<TableFunctionRef>();
+	ref->function = make_uniq<FunctionExpression>(
+	    QualifiedName(Identifier(), Identifier("rvbbit"), Identifier("mcp_rows")), std::move(args));
+	if (list.GetChildren().size() >= 9) {
+		auto alias = McpAlias(list.GetChild(8));
+		if (!alias.empty()) {
+			ref->alias = Identifier(alias);
+		}
+	}
+	return transformer.MakeResult<unique_ptr<TableRef>>(std::move(ref));
+}
+
+arena_ptr<TransformResultValue> FinalizeCallMcp(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	if (list.GetChildren().size() < 6) {
+		BadShape(parse_result, "CALL MCP");
+	}
+	auto server = AsIdentifier(list.GetChild(2));
+	auto tool = AsIdentifier(list.GetChild(4));
+	RequireMcp(server, tool);
+	string source;
+	unique_ptr<ParsedExpression> idempotency;
+	auto json = McpJsonArgs(transformer, list.GetChild(6), source, idempotency);
+	if (list.GetChildren().size() >= 9) {
+		auto &optional = Unwrap(list.GetChild(8));
+		if (optional.type == ParseResultType::OPTIONAL) {
+			auto &clause = optional.Cast<OptionalParseResult>();
+			if (clause.HasResult()) {
+				if (idempotency) {
+					throw ParserException("CALL MCP idempotency_key was given twice");
+				}
+				auto &with = Unwrap(clause.GetResult()).Cast<ListParseResult>();
+				idempotency = AsExpression(transformer, with.GetChild(with.GetChildren().size() - 1));
+			}
+		}
+	}
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(server));
+	args.push_back(ConstantExpression::String(tool));
+	args.push_back(std::move(json));
+	if (idempotency) {
+		args.push_back(std::move(idempotency));
+	}
+	auto call = Call("mcp_call", std::move(args));
+	call->SetAlias(Identifier("result"));
+	auto inner_node = make_uniq<SelectNode>();
+	inner_node->select_list.push_back(std::move(call));
+	inner_node->from_table = make_uniq<EmptyTableRef>();
+	auto inner = make_uniq<SelectStatement>();
+	inner->node = std::move(inner_node);
+	vector<unique_ptr<ParsedExpression>> flag_args;
+	flag_args.push_back(make_uniq<ColumnRefExpression>(Identifier("result")));
+	auto flag = Call("mcp_is_error", std::move(flag_args));
+	flag->SetAlias(Identifier("is_error"));
+	auto outer = make_uniq<SelectNode>();
+	outer->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier("result")));
+	outer->select_list.push_back(std::move(flag));
+	outer->from_table = make_uniq<SubqueryRef>(std::move(inner), Identifier("_mcp"));
+	auto select = make_uniq<SelectStatement>();
+	select->node = std::move(outer);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(select));
+}
+
 class RvbbitGrammarExtension : public GrammarExtension {
 public:
 	RvbbitGrammarExtension()
-	    : GrammarExtension("rvbbit", "Semantic predicates, SEMANTIC CASE, and CREATE DECISION TREE. Opt-in via "
-	                                 "active_grammar_extensions. Every form desugars to rvbbit.* functions.") {
+	    : GrammarExtension("rvbbit", "Semantic predicates, SEMANTIC CASE, CREATE DECISION TREE, and FROM/CALL MCP. "
+	                                 "Opt-in via active_grammar_extensions. Every form desugars to rvbbit.* functions.") {
 	}
 
 	vector<GrammarChange> GetChanges() const override {
 		vector<GrammarChange> changes;
-		for (auto word : {"'SEMANTIC'", "'ABOVE'", "'DECISION'", "'TREE'", "'DECIDE'"}) {
+		for (auto word : {"'SEMANTIC'", "'ABOVE'", "'DECISION'", "'TREE'", "'DECIDE'", "'MCP'", "'IDEMPOTENCY'"}) {
 			changes.push_back(GrammarChange::AddChoice("UnreservedKeyword", word));
 		}
 		changes.push_back(GrammarChange::AddRule(
@@ -322,6 +523,19 @@ public:
 		    [](PEGTransformer &transformer, ParseResult &result) {
 			    return Start(transformer, result, FinalizeCreateTree);
 		    }));
+		changes.push_back(GrammarChange::AddRule("RvbbitMcpAlias <- 'AS' Identifier / Identifier"));
+		changes.push_back(GrammarChange::AddRule(
+		    "RvbbitIdempotency <- 'WITH' 'IDEMPOTENCY' StringLiteral"));
+		changes.push_back(GrammarChange::AddRule(
+		    "RvbbitMcpTable <- 'LATERAL'? 'MCP' Identifier '.' Identifier '(' List(FunctionArgument)? ')' RvbbitMcpAlias?",
+		    [](PEGTransformer &transformer, ParseResult &result) {
+			    return Start(transformer, result, FinalizeMcpTable);
+		    }));
+		changes.push_back(GrammarChange::AddRule(
+		    "RvbbitCallMcp <- 'CALL' 'MCP' Identifier '.' Identifier '(' List(FunctionArgument)? ')' RvbbitIdempotency?",
+		    [](PEGTransformer &transformer, ParseResult &result) {
+			    return Start(transformer, result, FinalizeCallMcp);
+		    }));
 		changes.push_back(GrammarChange::AddRule(
 		    "RvbbitRelationExpr <- RvbbitAtom Identifier RvbbitAtom",
 		    [](PEGTransformer &transformer, ParseResult &result) {
@@ -335,6 +549,8 @@ public:
 		// Try this before CREATE TABLE so a failed CreateStatement does not have to backtrack
 		// out of a committed CREATE token.
 		changes.push_back(GrammarChange::PrependChoice("Statement", "RvbbitCreateDecisionTree"));
+		changes.push_back(GrammarChange::PrependChoice("Statement", "RvbbitCallMcp"));
+		changes.push_back(GrammarChange::PrependChoice("InnerTableRef", "RvbbitMcpTable"));
 		return changes;
 	}
 };

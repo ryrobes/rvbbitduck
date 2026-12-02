@@ -27,7 +27,7 @@ SET active_grammar_extensions = ['rvbbit'];
 
 `SET active_grammar_extensions = []` turns it back off. Nothing in the function API changes.
 
-`MEANS`, `ABOUT`, `SUPPORTS`, `CONTRADICTS`, and `IMPLIES` stay identifiers, not reserved words, so `rvbbit.means(...)` still parses while the grammar is on. `DECIDE`, `SEMANTIC`, `ABOVE`, `DECISION`, and `TREE` are added as unreserved keywords only while the grammar is active. They can still be column names. A function literally named `decide` would not resolve through the generic function rule; the plain name for a stored tree is `rvbbit.run_tree`.
+`MEANS`, `ABOUT`, `SUPPORTS`, `CONTRADICTS`, and `IMPLIES` stay identifiers, not reserved words, so `rvbbit.means(...)` still parses while the grammar is on. `DECIDE`, `SEMANTIC`, `ABOVE`, `DECISION`, `TREE`, `MCP`, and `IDEMPOTENCY` are added as unreserved keywords only while the grammar is active. They can still be column names. A function literally named `decide` would not resolve through the generic function rule; the plain name for a stored tree is `rvbbit.run_tree`.
 
 ## Decisions
 
@@ -335,14 +335,26 @@ JOIN desks d
 
 Put cheap predicates first in `WHERE`. The functions are volatile, so the planner will not constant-fold them into one call for the whole query, and it will not treat two different texts as the same value. Within one vector (up to 2048 rows) identical inputs are deduped, and a tree walks every active row of that vector before it moves to the next node.
 
+## MCP
+
+`FROM MCP` and `CALL MCP` desugar to `rvbbit.mcp_rows` and `rvbbit.mcp_call`. The server must already be attached, and the tool must be in its tool list. Arguments are `name := value` or one JSON string. `CALL` also takes `WITH IDEMPOTENCY 'key'` or `idempotency_key := 'key'`, and returns one row with `result` and `is_error`.
+
+```sql
+SELECT * FROM MCP gh.list_directory(path := '.');
+CALL MCP gh.write_note(text := 'one') WITH IDEMPOTENCY 'idem-9';
+```
+
+A join on the result is a normal join. The arguments themselves are bound once, so `LATERAL MCP srv.tool(arg := other.col)` is rejected. Typed macros from `rvbbit.mcp_wrap` are ordinary SQL and do not need the grammar.
+
 ## What the grammar API allowed
 
 DuckDB 2.0.1's `GrammarExtension` is opt-in (`active_grammar_extensions`) and C++ only. The changes that worked here:
 
-- `AddChoice` on `UnreservedKeyword`, so `SEMANTIC`, `ABOVE`, `DECISION`, `TREE`, and `DECIDE` tokenize as keywords only while the extension is active.
+- `AddChoice` on `UnreservedKeyword`, so `SEMANTIC`, `ABOVE`, `DECISION`, `TREE`, `DECIDE`, `MCP`, and `IDEMPOTENCY` tokenize as keywords only while the extension is active.
 - `AddRule` plus a transform that returns a normal `FunctionExpression`, `ComparisonExpression`, or `SelectStatement`.
 - `PrependChoice` on `SingleExpression` for `MEANS` / `ABOUT`, `SEMANTIC CASE`, and `DECIDE name FOR state`.
-- `AddChoice` on `Statement` for `CREATE DECISION TREE`.
+- `PrependChoice` on `Statement` for `CREATE DECISION TREE` and `CALL MCP`.
+- `PrependChoice` on `InnerTableRef` for `FROM MCP`.
 
 `MEANS`, `ABOUT`, and `NEAR` are not keywords. The expression is `atom identifier string-literal`, and the transform accepts `means`, `about`, `near`, `supports`, `contradicts`, and `implies`. That keeps `rvbbit.means(...)` working, because the function-name rule still wants an identifier. The left side has to be a column, literal, function call, parenthesized expression, struct, or `CASE`. `lower(body) MEANS 'x'` works. `a || b MEANS 'x'` does not; parenthesize the left side. `SUPPORTS`, `CONTRADICTS`, and `IMPLIES` use the same shape. `ABOVE` applies to `MEANS`, `ABOUT`, and `NEAR`.
 

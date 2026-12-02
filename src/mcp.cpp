@@ -10,8 +10,13 @@
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
-
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -970,7 +975,7 @@ void LoadTools(Server &server, const Json &listed) {
 			info.description = description->str;
 		}
 		if (auto schema = tool.Find("inputSchema")) {
-			info.input_schema = schema->Dump();
+			info.input_schema = schema->DumpInOrder();
 		}
 		if (auto annotations = tool.Find("annotations")) {
 			if (auto hint = annotations->Find("readOnlyHint"); hint && hint->IsBool()) {
@@ -2103,7 +2108,378 @@ ScalarFunction McpScalar(const string &name, scalar_function_t func, bool text) 
 	return fun;
 }
 
+string QuoteIdent(const string &name) {
+	string out = "\"";
+	for (auto ch : name) {
+		if (ch == '"') {
+			out += "\"\"";
+		} else {
+			out.push_back(ch);
+		}
+	}
+	out.push_back('"');
+	return out;
+}
+
+string QuoteLiteral(const string &name) {
+	string out = "'";
+	for (auto ch : name) {
+		if (ch == '\'') {
+			out += "''";
+		} else {
+			out.push_back(ch);
+		}
+	}
+	out.push_back('\'');
+	return out;
+}
+
+string DefaultWrapSchema(const string &server) {
+	string out = "mcp_";
+	for (unsigned char ch : server) {
+		if (std::isalnum(ch)) {
+			out.push_back(static_cast<char>(std::tolower(ch)));
+		} else {
+			out.push_back('_');
+		}
+	}
+	return out;
+}
+
+string NamedBind(TableFunctionBindInput &input, const char *key) {
+	auto found = input.named_parameters.find(Identifier(key));
+	if (found == input.named_parameters.end() || found->second.IsNull()) {
+		return "";
+	}
+	return StringValue::Get(found->second);
+}
+
+string PositionalBind(const vector<Value> &inputs, idx_t index) {
+	if (index >= inputs.size() || inputs[index].IsNull()) {
+		return "";
+	}
+	return StringValue::Get(inputs[index]);
+}
+
+void McpArgsFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	if (args.ColumnCount() % 2 != 0) {
+		throw InvalidInputException("rvbbit.mcp_args expects key, value pairs");
+	}
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto object = Json::Object();
+		for (idx_t col = 0; col < args.ColumnCount(); col += 2) {
+			auto key = args.data[col].GetValue(row);
+			if (key.IsNull() || key.type().id() != LogicalTypeId::VARCHAR) {
+				throw InvalidInputException("rvbbit.mcp_args keys must be non-null strings");
+			}
+			auto value = args.data[col + 1].GetValue(row);
+			if (value.IsNull()) {
+				continue;
+			}
+			object.Set(StringValue::Get(key), ValueToJson(value));
+		}
+		result.SetValue(row, Value(object.Dump()));
+	}
+}
+
+void McpIsErrorFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto value = args.data[0].GetValue(row);
+		if (value.IsNull()) {
+			result.SetValue(row, Value(LogicalType::BOOLEAN));
+			continue;
+		}
+		try {
+			auto parsed = Json::Parse(StringValue::Get(value));
+			auto flag = parsed.Find("isError");
+			result.SetValue(row, Value::BOOLEAN(flag && flag->IsBool() && flag->b));
+		} catch (const std::exception &) {
+			result.SetValue(row, Value(LogicalType::BOOLEAN));
+		}
+	}
+}
+
+string SqlTypeName(const Json &schema) {
+	if (auto any = schema.Find("anyOf"); any && any->IsArray()) {
+		for (auto &option : any->arr) {
+			if (auto kind = option.Find("type"); kind && kind->IsString() && kind->str != "null") {
+				return SqlTypeName(option);
+			}
+		}
+	}
+	string type;
+	if (auto kind = schema.Find("type"); kind && kind->IsString()) {
+		type = kind->str;
+	} else if (auto kind = schema.Find("type"); kind && kind->IsArray()) {
+		for (auto &option : kind->arr) {
+			if (option.IsString() && option.str != "null") {
+				type = option.str;
+				break;
+			}
+		}
+	}
+	if (type == "integer") {
+		return "BIGINT";
+	}
+	if (type == "number") {
+		return "DOUBLE";
+	}
+	if (type == "boolean") {
+		return "BOOLEAN";
+	}
+	if (type == "array") {
+		string item = "VARCHAR";
+		if (auto items = schema.Find("items")) {
+			item = SqlTypeName(*items);
+		}
+		if (item == "VARCHAR" || item == "BIGINT" || item == "DOUBLE" || item == "BOOLEAN") {
+			return item + "[]";
+		}
+		return "VARCHAR";
+	}
+	if (type == "object") {
+		auto properties = schema.Find("properties");
+		if (!properties || !properties->IsObject() || properties->obj.empty()) {
+			return "VARCHAR";
+		}
+		string out = "STRUCT(";
+		bool first = true;
+		for (auto &field : properties->obj) {
+			if (!first) {
+				out += ", ";
+			}
+			first = false;
+			out += QuoteIdent(field.first) + " " + SqlTypeName(field.second);
+		}
+		out += ")";
+		return out;
+	}
+	return "VARCHAR";
+}
+
+struct MacroArg {
+	string name;
+	string sql_type;
+	bool required = false;
+};
+
+vector<MacroArg> SchemaArgs(const string &input_schema) {
+	vector<MacroArg> args;
+	if (input_schema.empty()) {
+		return args;
+	}
+	Json schema;
+	try {
+		schema = Json::Parse(input_schema);
+	} catch (const std::exception &) {
+		return args;
+	}
+	auto properties = schema.Find("properties");
+	if (!properties || !properties->IsObject()) {
+		return args;
+	}
+	identifier_set_t required;
+	if (auto list = schema.Find("required"); list && list->IsArray()) {
+		for (auto &item : list->arr) {
+			if (item.IsString() && !item.str.empty()) {
+				required.insert(Identifier(item.str));
+			}
+		}
+	}
+	for (auto &field : properties->obj) {
+		if (field.first.empty()) {
+			continue;
+		}
+		MacroArg arg;
+		arg.name = field.first;
+		arg.sql_type = SqlTypeName(field.second);
+		arg.required = required.find(Identifier(field.first)) != required.end();
+		args.push_back(std::move(arg));
+	}
+	std::stable_partition(args.begin(), args.end(), [](const MacroArg &arg) { return arg.required; });
+	return args;
+}
+
+string SignatureText(const vector<MacroArg> &args) {
+	string out;
+	for (idx_t i = 0; i < args.size(); i++) {
+		if (i) {
+			out += ", ";
+		}
+		out += args[i].name + " " + args[i].sql_type;
+		if (!args[i].required) {
+			out += " := NULL";
+		}
+	}
+	return out;
+}
+
+string ArgsCall(const vector<MacroArg> &args) {
+	if (args.empty()) {
+		return "'{}'";
+	}
+	string out = "rvbbit.mcp_args(";
+	for (idx_t i = 0; i < args.size(); i++) {
+		if (i) {
+			out += ", ";
+		}
+		out += QuoteLiteral(args[i].name) + ", " + QuoteIdent(args[i].name);
+	}
+	out += ")";
+	return out;
+}
+
+Identifier DefaultCatalog(ClientContext &context) {
+	return DatabaseManager::GetDefaultDatabase(context);
+}
+
+void ExecSql(ClientContext &context, const string &sql) {
+	// A SELECT that binds this function is a read-only transaction, so the catalog
+	// change runs on its own connection and commits before the caller uses the macros.
+	Connection connection(*context.db);
+	auto result = connection.Query(sql);
+	if (result->HasError()) {
+		throw InvalidInputException(result->GetError());
+	}
+}
+
+void EnsureSchema(ClientContext &context, const string &schema) {
+	ExecSql(context, "CREATE SCHEMA IF NOT EXISTS " + QuoteIdent(schema));
+}
+
+void InstallMacro(ClientContext &context, const string &sql) {
+	ExecSql(context, sql);
+}
+
+void DropMacro(ClientContext &context, const Identifier &, const string &schema, const string &name, CatalogType type) {
+	string kind = type == CatalogType::TABLE_MACRO_ENTRY ? "MACRO TABLE" : "MACRO";
+	ExecSql(context, "DROP " + kind + " IF EXISTS " + QuoteIdent(schema) + "." + QuoteIdent(name));
+}
+
+unique_ptr<FunctionData> WrapBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                  vector<Identifier> &names) {
+	auto data = make_uniq<RowsData>();
+	names = {Identifier("schema"), Identifier("name"), Identifier("kind"), Identifier("tool"), Identifier("mode"),
+	         Identifier("arguments")};
+	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("rvbbit.mcp_wrap needs a server name");
+	}
+	auto server_name = StringValue::Get(input.inputs[0]);
+	auto glob = NamedBind(input, "tool_glob");
+	if (glob.empty()) {
+		glob = PositionalBind(input.inputs, 1);
+	}
+	auto schema = NamedBind(input, "schema");
+	if (schema.empty()) {
+		schema = PositionalBind(input.inputs, 2);
+	}
+	if (schema.empty()) {
+		schema = DefaultWrapSchema(server_name);
+	}
+	auto server = RequireServer(server_name);
+	EnsureConnected(*server, context);
+	struct Planned {
+		ToolInfo tool;
+		bool read;
+		string mode;
+	};
+	vector<Planned> planned;
+	{
+		std::lock_guard<std::mutex> lock(server->mu);
+		for (auto &tool : server->tools) {
+			if (tool.name.empty()) {
+				continue;
+			}
+			if (!glob.empty() && glob != "*" && !MatchTool(glob, tool.name)) {
+				continue;
+			}
+			auto mode = ClassifyTool(context, *server, &tool, tool.name);
+			planned.push_back({tool, mode.read, mode.read ? "read" : "mutate"});
+		}
+	}
+	EnsureSchema(context, schema);
+	for (auto &item : planned) {
+		auto args = SchemaArgs(item.tool.input_schema);
+		auto signature = SignatureText(args);
+		auto target = item.read ? "rvbbit.mcp_text" : "rvbbit.mcp_call";
+		auto scalar = "CREATE OR REPLACE MACRO " + QuoteIdent(schema) + "." + QuoteIdent(item.tool.name) + "(" +
+		              signature + ") AS " + target + "(" + QuoteLiteral(server_name) + ", " +
+		              QuoteLiteral(item.tool.name) + ", " + ArgsCall(args) + ")";
+		InstallMacro(context, scalar);
+		data->rows.push_back({schema, item.tool.name, "scalar", item.tool.name, item.mode, signature});
+		if (!item.read) {
+			continue;
+		}
+		auto table = "CREATE OR REPLACE MACRO " + QuoteIdent(schema) + "." + QuoteIdent(item.tool.name) + "(" +
+		             signature + ") AS TABLE SELECT * FROM rvbbit.mcp_rows(" + QuoteLiteral(server_name) + ", " +
+		             QuoteLiteral(item.tool.name) + ", " + ArgsCall(args) + ")";
+		InstallMacro(context, table);
+		data->rows.push_back({schema, item.tool.name, "table", item.tool.name, item.mode, signature});
+	}
+	return std::move(data);
+}
+
+unique_ptr<FunctionData> UnwrapBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                    vector<Identifier> &names) {
+	auto data = make_uniq<RowsData>();
+	names = {Identifier("schema"), Identifier("name"), Identifier("kind")};
+	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("rvbbit.mcp_unwrap needs a server name");
+	}
+	auto server_name = StringValue::Get(input.inputs[0]);
+	auto schema = NamedBind(input, "schema");
+	if (schema.empty()) {
+		schema = PositionalBind(input.inputs, 1);
+	}
+	if (schema.empty()) {
+		schema = DefaultWrapSchema(server_name);
+	}
+	auto catalog = DefaultCatalog(context);
+	auto entry = Catalog::GetSchema(context, catalog, Identifier(schema), OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		return std::move(data);
+	}
+	vector<std::pair<string, CatalogType>> found;
+	auto collect = [&](CatalogType type) {
+		entry->Scan(context, type, [&](CatalogEntry &item) {
+			found.push_back({item.name.GetIdentifierName(), type});
+		});
+	};
+	collect(CatalogType::MACRO_ENTRY);
+	collect(CatalogType::TABLE_MACRO_ENTRY);
+	for (auto &item : found) {
+		DropMacro(context, catalog, schema, item.first, item.second);
+		data->rows.push_back(
+		    {schema, item.first, item.second == CatalogType::TABLE_MACRO_ENTRY ? "table" : "scalar"});
+	}
+	return std::move(data);
+}
+
 } // namespace
+
+bool McpResolveTool(const string &server_name, const string &tool, string &error) {
+	shared_ptr<Server> server;
+	{
+		auto &state = State();
+		std::lock_guard<std::mutex> lock(state.mu);
+		auto found = state.servers.find(server_name);
+		if (found == state.servers.end()) {
+			error = "unknown MCP server '" + server_name +
+			        "'. Attach it with rvbbit.mcp_attach before FROM MCP or CALL MCP";
+			return false;
+		}
+		server = found->second;
+	}
+	std::lock_guard<std::mutex> lock(server->mu);
+	if (!FindTool(*server, tool)) {
+		error = "unknown MCP tool '" + tool + "' on server '" + server_name + "'";
+		return false;
+	}
+	return true;
+}
 
 void McpRowsScanReal(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	ResourcesScan(context, input, output);
@@ -2173,6 +2549,29 @@ void RegisterMcpFunctions(ExtensionLoader &loader) {
 	TableFunction rows(Identifier("mcp_rows"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::ANY},
 	                   McpRowsScanReal, McpRowsBind, ServersInit);
 	loader.RegisterFunction(rows);
+	FunctionSignature wrap_signature(
+	    {FunctionParameter(Identifier("server"), LogicalType::VARCHAR),
+	     FunctionParameter(Identifier("tool_glob"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR)),
+	     FunctionParameter(Identifier("schema"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
+	    LogicalType::INVALID);
+	TableFunction wrap(Identifier("mcp_wrap"), std::move(wrap_signature), ResourcesScan, WrapBind, ServersInit);
+	loader.RegisterFunction(wrap);
+	FunctionSignature unwrap_signature(
+	    {FunctionParameter(Identifier("server"), LogicalType::VARCHAR),
+	     FunctionParameter(Identifier("schema"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
+	    LogicalType::INVALID);
+	TableFunction unwrap(Identifier("mcp_unwrap"), std::move(unwrap_signature), ResourcesScan, UnwrapBind, ServersInit);
+	loader.RegisterFunction(unwrap);
+	ScalarFunction args_fun(Identifier("mcp_args"), vector<LogicalType> {}, LogicalType::VARCHAR, McpArgsFunction, nullptr,
+	                        nullptr, nullptr, LogicalType::ANY, FunctionStability::CONSISTENT,
+	                        FunctionNullHandling::SPECIAL_HANDLING);
+	args_fun.SetFallible();
+	loader.RegisterFunction(args_fun);
+	ScalarFunction is_error_fun(Identifier("mcp_is_error"), {FunctionParameter("result", LogicalType::VARCHAR)},
+	                            LogicalType::BOOLEAN, McpIsErrorFunction);
+	is_error_fun.SetFallible();
+	is_error_fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	loader.RegisterFunction(is_error_fun);
 	(void)call_set;
 }
 

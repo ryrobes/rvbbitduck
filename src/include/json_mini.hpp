@@ -58,8 +58,10 @@ struct Json {
 	//! Parse one JSON value. Throws std::runtime_error on malformed input.
 	static Json Parse(const string &text);
 
-	//! Canonical compact JSON.
+	//! Canonical compact JSON. Object keys are sorted.
 	string Dump() const;
+	//! Compact JSON that keeps object key order.
+	string DumpInOrder() const;
 
 	//! All string values and keys, used by the mock scorer.
 	string TextBlob() const;

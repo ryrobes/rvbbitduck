@@ -174,9 +174,9 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 | Ledger | `ledger`, `spend`, `ledger_reset` |
 | Operator DDL | `create_operator`, `set_operator_retry`, `set_operator_wards`, `set_operator_takes`, `operators` |
 | Session | `version`, `key_source`, `secret_configured`, `grammar_registered`, `cache_purge`, `cache_clear_memory`, `cache_stats`, `http_log`, `http_log_reset`, `max_post_batch`, `mock_reset`, `mock_fail_next`, `mock_noul` |
-| MCP | `mcp_attach`, `mcp_detach`, `mcp_probe`, `mcp_servers`, `mcp_tools`, `mcp_resources`, `mcp_calls`, `mcp_call`, `mcp_text`, `mcp_rows` |
+| MCP | `mcp_attach`, `mcp_detach`, `mcp_probe`, `mcp_servers`, `mcp_tools`, `mcp_resources`, `mcp_calls`, `mcp_call`, `mcp_text`, `mcp_rows`, `mcp_wrap`, `mcp_unwrap`, `mcp_args`, `mcp_is_error` |
 
-`MEANS`, `ABOUT`, `NEAR`, `ABOVE`, `SUPPORTS`, `CONTRADICTS`, `IMPLIES`, `SEMANTIC CASE`, `DECIDE`, and `CREATE DECISION TREE` are the grammar forms. Turn them on with `SET active_grammar_extensions = ['rvbbit']`.
+`MEANS`, `ABOUT`, `NEAR`, `ABOVE`, `SUPPORTS`, `CONTRADICTS`, `IMPLIES`, `SEMANTIC CASE`, `DECIDE`, `CREATE DECISION TREE`, `FROM MCP`, and `CALL MCP` are the grammar forms. Turn them on with `SET active_grammar_extensions = ['rvbbit']`.
 
 ## Settings
 
@@ -244,13 +244,25 @@ Stdio commands must be absolute paths listed in `rvbbit_mcp_allowed_commands`. A
 
 `mcp_rows` calls the tool once at bind and freezes the columns from that response. An array, or an object that holds one array, becomes columns. An object with no array, such as filesystem `list_directory`'s `{"content":"..."}`, is one row. Otherwise each content block is a row, unless a text block is a JSON array of objects. Details are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 
-Leave `rvbbit_mcp_policy` empty only for a trusted local session. A front door should deny by default and then `SET lock_configuration = true`. `FROM MCP` and a wrap helper that creates a macro per tool are a later phase.
+`mcp_wrap` creates a scalar macro per tool in schema `mcp_<server>`, and a table macro as well for a read. Required arguments are positional. Optional ones default to NULL and are left out of the JSON. `mcp_unwrap` drops the macros in that schema. The mode and the policy still apply when the macro runs.
+
+```sql
+SELECT * FROM rvbbit.mcp_wrap('gh');
+SELECT * FROM mcp_gh.list_directory('.');
+SET active_grammar_extensions = ['rvbbit'];
+SELECT * FROM MCP gh.list_directory(path := '.');
+CALL MCP gh.create_issue(title := 'cancel') WITH IDEMPOTENCY 'idem-1';
+```
+
+`FROM MCP` is `mcp_rows`. `CALL MCP` is one `mcp_call` and returns `result` plus `is_error`. Arguments are constants: a join on the result works, and a lateral reference to another row's column does not, because the tool call is fixed at bind. Details are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
+
+Leave `rvbbit_mcp_policy` empty only for a trusted local session. A front door should deny by default and then `SET lock_configuration = true`.
 
 ## Next
 
 1. **Heterogeneous `takes.nodes`.** Homogeneous `factor` takes already run. A receipt ledger is `rvbbit.ledger()` / `rvbbit.spend()`.
 2. **HNSW persistence and tuning.** `embed_index` creates the cosine index when `vss` is loaded. Index options such as `M` and `ef_construction` are still the `CREATE INDEX ... WITH (...)` form.
-3. **Grammar follow-ups, only if the API grows.** A real precedence slot for word operators, and a `WHEN` arm that can hold a comparison. Until then the function form stays the contract.
+3. **Grammar precedence, only if the API grows.** `FROM MCP` and `CALL MCP` are in. A real precedence slot for word operators, and a `WHEN` arm that can hold a comparison, still are not: the grammar API cannot insert a level into `ComparisonExpression` without replacing that rule. Until then the function form stays the contract for those.
 4. **Live checks, still outside CI.** `scripts/live_smoke.sh` runs truth, choose, embed, locate, truth_rank, a nested `no` branch, `classify_collection`, and the ledger when `OPENROUTER_API_KEY` is set. CI runs `scripts/transport_smoke.sh` against a local HTTP/HTTPS server instead, and refuses to spend a key.
 5. **WASM transport.** The native client is libcurl. An emscripten build needs its own POST implementation behind `LivePostMany`.
 

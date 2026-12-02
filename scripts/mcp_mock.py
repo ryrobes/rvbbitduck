@@ -17,7 +17,11 @@ TOOLS = [
     {
         "name": "echo",
         "description": "Repeat a message",
-        "inputSchema": {"type": "object", "properties": {"message": {"type": "string"}}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"],
+        },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
     },
     {
@@ -65,6 +69,23 @@ TOOLS = [
         "name": "text_table",
         "description": "A text block that is a JSON array of objects",
         "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "typed",
+        "description": "Required and optional arguments of several JSON types",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string"},
+                "count": {"type": "integer"},
+                "score": {"type": "number"},
+                "flag": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "note": {"type": "string"},
+            },
+            "required": ["label", "count"],
+        },
         "annotations": {"readOnlyHint": True},
     },
     {
@@ -137,9 +158,23 @@ def handle(request, session_header):
         if name == "fail_tool":
             return result(rpc_id, {"content": [{"type": "text", "text": "nope"}], "isError": True})
         if name == "write_note":
+            text = "wrote " + str(arguments.get("text", ""))
+            key = str(meta.get("idempotencyKey", "") or "")
+            if key:
+                text += "|" + key
+            return result(rpc_id, {"content": [{"type": "text", "text": text}], "isError": False})
+        if name == "typed":
             return result(
                 rpc_id,
-                {"content": [{"type": "text", "text": "wrote " + str(arguments.get("text", ""))}], "isError": False},
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "typed:" + json.dumps(arguments, separators=(",", ":"), sort_keys=True),
+                        }
+                    ],
+                    "isError": False,
+                },
             )
         if name == "list_directory":
             return result(

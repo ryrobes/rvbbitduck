@@ -381,7 +381,7 @@ string FormatNumber(double value) {
 	return buf;
 }
 
-void DumpInto(const Json &json, string &out) {
+void DumpInto(const Json &json, string &out, bool sort_keys) {
 	switch (json.type) {
 	case Json::Type::NUL:
 		out += "null";
@@ -401,7 +401,7 @@ void DumpInto(const Json &json, string &out) {
 			if (i) {
 				out.push_back(',');
 			}
-			DumpInto(json.arr[i], out);
+			DumpInto(json.arr[i], out, sort_keys);
 		}
 		out.push_back(']');
 		break;
@@ -412,7 +412,10 @@ void DumpInto(const Json &json, string &out) {
 		for (idx_t i = 0; i < json.obj.size(); i++) {
 			order.push_back(i);
 		}
-		std::sort(order.begin(), order.end(), [&](idx_t a, idx_t b) { return json.obj[a].first < json.obj[b].first; });
+		if (sort_keys) {
+			std::sort(order.begin(), order.end(),
+			          [&](idx_t a, idx_t b) { return json.obj[a].first < json.obj[b].first; });
+		}
 		out.push_back('{');
 		for (idx_t i = 0; i < order.size(); i++) {
 			if (i) {
@@ -420,7 +423,7 @@ void DumpInto(const Json &json, string &out) {
 			}
 			DumpString(json.obj[order[i]].first, out);
 			out.push_back(':');
-			DumpInto(json.obj[order[i]].second, out);
+			DumpInto(json.obj[order[i]].second, out, sort_keys);
 		}
 		out.push_back('}');
 		break;
@@ -466,7 +469,14 @@ Json Json::Parse(const string &text) {
 string Json::Dump() const {
 	string out;
 	out.reserve(64);
-	DumpInto(*this, out);
+	DumpInto(*this, out, true);
+	return out;
+}
+
+string Json::DumpInOrder() const {
+	string out;
+	out.reserve(64);
+	DumpInto(*this, out, false);
 	return out;
 }
 

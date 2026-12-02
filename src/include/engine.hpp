@@ -210,6 +210,8 @@ bool SaveTree(ClientContext &context, const string &name, const string &tree_jso
 void McpSaveAttachment(ClientContext &context, const string &name, const string &secret_name);
 void McpDropAttachment(ClientContext &context, const string &name);
 vector<std::pair<string, string>> McpLoadAttachments(ClientContext &context);
+//! Grammar check. On failure, error is a parser-facing sentence and the function returns false.
+bool McpResolveTool(const string &server, const string &tool, string &error);
 bool LoadTree(ClientContext &context, const string &name, string &tree_json_out);
 bool DropTree(ClientContext &context, const string &name);
 

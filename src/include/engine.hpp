@@ -154,7 +154,7 @@ SpendSummary SpendSnapshot(ClientContext &context);
 void LedgerReset(ClientContext &context);
 
 void MockReset();
-void MockFailNext(int32_t count, int32_t status);
+void MockFailNext(int32_t count, int32_t status, string body = "");
 void MockNoul(string state_substr, string instruction_substr, double score);
 
 //! Named decision trees, stored in memory and in the persistent cache when set.

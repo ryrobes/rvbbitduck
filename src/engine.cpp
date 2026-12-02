@@ -127,6 +127,7 @@ public:
 
 	int32_t fail_remaining = 0;
 	int32_t fail_status = 500;
+	string fail_body;
 	vector<NoulOverride> noul_overrides;
 
 	unordered_map<string, string> trees;
@@ -140,7 +141,8 @@ public:
 	// The nested cache database shares this process with the DuckDB that loaded
 	// the extension. Destroying it from this singleton's destructor runs after
 	// DuckDB's own teardown and corrupts the heap, which fails the test runner
-	// even when every assertion passed. The OS reclaims the leak at exit.
+	// even when every assertion passed. Checkpoint when the connection is closed
+	// instead, and leak the objects here. The OS reclaims the leak.
 	~Engine() {
 		cache_con.release();
 		cache_db.release();
@@ -227,6 +229,7 @@ string Endpoint(const ProviderConfig &provider, const string &kind) {
 }
 
 void MigrateLedger(Connection &con);
+void CheckpointCache(Connection &con);
 string QueryOne(Connection &con, const string &sql, bool &found);
 
 int64_t NanoCost(double cost) {
@@ -237,6 +240,107 @@ int64_t NanoCost(double cost) {
 	return scaled < 0 ? 0 : scaled;
 }
 
+void CheckpointCache(Connection &con) {
+	auto checkpoint = con.Query("CHECKPOINT");
+	if (checkpoint->HasError()) {
+		throw InvalidInputException("rvbbit persistent cache: " + checkpoint->GetError());
+	}
+}
+
+void CloseCache(Engine &engine) {
+	if (engine.cache_con) {
+		CheckpointCache(*engine.cache_con);
+	}
+	engine.cache_con.reset();
+	engine.cache_db.reset();
+	engine.cache_path.clear();
+}
+
+void ExecCacheQuery(Connection &con, const string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		throw InvalidInputException("rvbbit persistent cache: " + result->GetError());
+	}
+}
+
+//! Older files store recorded_at as a naive timestamp. Those values are UTC instants.
+//! Copy them onto a TIMESTAMPTZ column in C++ so the WAL never contains AT TIME ZONE,
+//! which would autoload ICU when the next process replays it.
+void RewriteNaiveTimestamps(Connection &con) {
+	auto loaded = con.Query("SELECT seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, cache_hit, "
+	                        "latency_ms, status, recorded_at, cost_nano FROM ledger ORDER BY seq");
+	if (loaded->HasError()) {
+		throw InvalidInputException("rvbbit ledger: " + loaded->GetError());
+	}
+	struct Stored {
+		int64_t seq;
+		string kind;
+		string model;
+		string endpoint;
+		int64_t prompt_tokens;
+		int64_t completion_tokens;
+		double cost;
+		bool cache_hit;
+		int64_t latency_ms;
+		int32_t status;
+		bool has_time;
+		int64_t recorded_at;
+		bool has_nano;
+		int64_t cost_nano;
+	};
+	vector<Stored> rows;
+	while (auto chunk = loaded->Fetch()) {
+		for (idx_t i = 0; i < chunk->size(); i++) {
+			Stored row;
+			row.seq = chunk->GetValue(0, i).GetValue<int64_t>();
+			row.kind = StringValue::Get(chunk->GetValue(1, i));
+			row.model = StringValue::Get(chunk->GetValue(2, i));
+			row.endpoint = StringValue::Get(chunk->GetValue(3, i));
+			row.prompt_tokens = chunk->GetValue(4, i).GetValue<int64_t>();
+			row.completion_tokens = chunk->GetValue(5, i).GetValue<int64_t>();
+			row.cost = chunk->GetValue(6, i).IsNull() ? 0 : chunk->GetValue(6, i).GetValue<double>();
+			row.cache_hit = chunk->GetValue(7, i).GetValue<bool>();
+			row.latency_ms = chunk->GetValue(8, i).GetValue<int64_t>();
+			row.status = chunk->GetValue(9, i).GetValue<int32_t>();
+			auto recorded = chunk->GetValue(10, i);
+			row.has_time = !recorded.IsNull();
+			row.recorded_at = row.has_time ? recorded.GetValue<timestamp_t>().value : 0;
+			auto nano = chunk->GetValue(11, i);
+			row.has_nano = !nano.IsNull();
+			row.cost_nano = row.has_nano ? nano.GetValue<int64_t>() : 0;
+			rows.push_back(std::move(row));
+		}
+	}
+	ExecCacheQuery(con,
+	               "CREATE TABLE ledger_migrated(seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR, "
+	               "prompt_tokens BIGINT, completion_tokens BIGINT, cost DOUBLE, cache_hit BOOLEAN, "
+	               "latency_ms BIGINT, status INTEGER, recorded_at TIMESTAMPTZ, cost_nano BIGINT)");
+	auto prepared = con.Prepare("INSERT INTO ledger_migrated VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+	if (prepared->HasError()) {
+		throw InvalidInputException("rvbbit ledger: " + prepared->GetError());
+	}
+	for (auto &row : rows) {
+		vector<Value> values {Value::BIGINT(row.seq),
+		                      Value(row.kind),
+		                      Value(row.model),
+		                      Value(row.endpoint),
+		                      Value::BIGINT(row.prompt_tokens),
+		                      Value::BIGINT(row.completion_tokens),
+		                      Value::DOUBLE(row.cost),
+		                      Value::BOOLEAN(row.cache_hit),
+		                      Value::BIGINT(row.latency_ms),
+		                      Value::INTEGER(row.status),
+		                      row.has_time ? Value::TIMESTAMPTZ(timestamp_tz_t(row.recorded_at)) : Value(LogicalType::TIMESTAMP_TZ),
+		                      row.has_nano ? Value::BIGINT(row.cost_nano) : Value(LogicalType::BIGINT)};
+		auto inserted = prepared->Execute(values);
+		if (inserted->HasError()) {
+			throw InvalidInputException("rvbbit ledger: " + inserted->GetError());
+		}
+	}
+	ExecCacheQuery(con, "DROP TABLE ledger");
+	ExecCacheQuery(con, "ALTER TABLE ledger_migrated RENAME TO ledger");
+}
+
 void EnsureCache(Engine &engine, const string &path) {
 	if (path.empty()) {
 		return;
@@ -244,8 +348,7 @@ void EnsureCache(Engine &engine, const string &path) {
 	if (engine.cache_con && engine.cache_path == path) {
 		return;
 	}
-	engine.cache_con.reset();
-	engine.cache_db.reset();
+	CloseCache(engine);
 	engine.cache_path = path;
 	engine.cache_db = make_uniq<DuckDB>(path);
 	engine.cache_con = make_uniq<Connection>(*engine.cache_db);
@@ -261,6 +364,7 @@ void EnsureCache(Engine &engine, const string &path) {
 		throw InvalidInputException("rvbbit persistent cache: " + created->GetError());
 	}
 	MigrateLedger(*engine.cache_con);
+	CheckpointCache(*engine.cache_con);
 }
 
 void MigrateLedger(Connection &con) {
@@ -269,13 +373,9 @@ void MigrateLedger(Connection &con) {
 	                     "SELECT data_type FROM information_schema.columns WHERE table_name = 'ledger' AND "
 	                     "column_name = 'recorded_at'",
 	                     found);
-	if (found && kind.find("TIME ZONE") == string::npos) {
-		// Naive values written by older builds are UTC instants.
-		auto altered = con.Query(
-		    "ALTER TABLE ledger ALTER recorded_at TYPE TIMESTAMPTZ USING recorded_at AT TIME ZONE 'UTC'");
-		if (altered->HasError()) {
-			throw InvalidInputException("rvbbit ledger: " + altered->GetError());
-		}
+	// "TIMESTAMP WITHOUT TIME ZONE" contains "TIME ZONE" but is still the naive type.
+	if (found && kind.find("WITH TIME ZONE") == string::npos) {
+		RewriteNaiveTimestamps(con);
 	}
 	auto backfill = con.Query(
 	    "UPDATE ledger SET cost_nano = CAST(round(cost * 1000000000) AS BIGINT) WHERE cost_nano IS NULL");
@@ -284,48 +384,68 @@ void MigrateLedger(Connection &con) {
 	}
 }
 
+//! The cache file and the in-memory ledger follow rvbbit_cache_path. A later SET
+//! reopens the file and replaces the rows that ledger() and spend() see.
+void SyncCache(Engine &engine, const string &path) {
+	if (path == engine.cache_path && (path.empty() || engine.cache_con)) {
+		return;
+	}
+	CloseCache(engine);
+	engine.lru.clear();
+	engine.trees.clear();
+	engine.ledger.clear();
+	engine.ledger_seq = 0;
+	engine.ledger_loaded = false;
+	engine.ledger_loaded_path.clear();
+	if (path.empty()) {
+		return;
+	}
+	EnsureCache(engine, path);
+}
+
+void LoadLedger(Engine &engine) {
+	auto loaded = engine.cache_con->Query("SELECT seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, "
+	                                      "cache_hit, latency_ms, status, recorded_at, cost_nano FROM ledger ORDER BY seq");
+	if (loaded->HasError()) {
+		throw InvalidInputException("rvbbit ledger: " + loaded->GetError());
+	}
+	while (auto chunk = loaded->Fetch()) {
+		for (idx_t i = 0; i < chunk->size(); i++) {
+			LedgerRow stored;
+			stored.seq = chunk->GetValue(0, i).GetValue<int64_t>();
+			stored.kind = StringValue::Get(chunk->GetValue(1, i));
+			stored.model = StringValue::Get(chunk->GetValue(2, i));
+			stored.endpoint = StringValue::Get(chunk->GetValue(3, i));
+			stored.prompt_tokens = chunk->GetValue(4, i).GetValue<int64_t>();
+			stored.completion_tokens = chunk->GetValue(5, i).GetValue<int64_t>();
+			auto cost = chunk->GetValue(6, i);
+			stored.cache_hit = chunk->GetValue(7, i).GetValue<bool>();
+			stored.latency_ms = chunk->GetValue(8, i).GetValue<int64_t>();
+			stored.status = chunk->GetValue(9, i).GetValue<int32_t>();
+			auto recorded = chunk->GetValue(10, i);
+			if (!recorded.IsNull()) {
+				stored.recorded_at = recorded.GetValue<timestamp_tz_t>().value;
+			}
+			auto nano = chunk->GetValue(11, i);
+			if (!nano.IsNull()) {
+				stored.cost_nano = nano.GetValue<int64_t>();
+			} else if (!cost.IsNull()) {
+				stored.cost_nano = NanoCost(cost.GetValue<double>());
+			}
+			engine.ledger.push_back(std::move(stored));
+			engine.ledger_seq = std::max(engine.ledger_seq, engine.ledger.back().seq);
+		}
+	}
+	engine.ledger_loaded = true;
+	engine.ledger_loaded_path = engine.cache_path;
+}
+
 void Engine::RememberLedger(ClientContext &context, LedgerRow row) {
 	std::lock_guard<std::mutex> lock(mu);
 	auto path = SettingString(context, "rvbbit_cache_path", "");
-	if (!path.empty() && (!ledger_loaded || ledger_loaded_path != path)) {
-		EnsureCache(*this, path);
-		auto loaded = cache_con->Query(
-		    "SELECT seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, "
-		    "cache_hit, latency_ms, status, recorded_at, cost_nano FROM ledger ORDER BY seq");
-		if (loaded->HasError()) {
-			throw InvalidInputException("rvbbit ledger: " + loaded->GetError());
-		}
-		if (!ledger_loaded) {
-			while (auto chunk = loaded->Fetch()) {
-				for (idx_t i = 0; i < chunk->size(); i++) {
-					LedgerRow stored;
-					stored.seq = chunk->GetValue(0, i).GetValue<int64_t>();
-					stored.kind = StringValue::Get(chunk->GetValue(1, i));
-					stored.model = StringValue::Get(chunk->GetValue(2, i));
-					stored.endpoint = StringValue::Get(chunk->GetValue(3, i));
-					stored.prompt_tokens = chunk->GetValue(4, i).GetValue<int64_t>();
-					stored.completion_tokens = chunk->GetValue(5, i).GetValue<int64_t>();
-					auto cost = chunk->GetValue(6, i);
-					stored.cache_hit = chunk->GetValue(7, i).GetValue<bool>();
-					stored.latency_ms = chunk->GetValue(8, i).GetValue<int64_t>();
-					stored.status = chunk->GetValue(9, i).GetValue<int32_t>();
-					auto recorded = chunk->GetValue(10, i);
-					if (!recorded.IsNull()) {
-						stored.recorded_at = recorded.GetValue<timestamp_tz_t>().value;
-					}
-					auto nano = chunk->GetValue(11, i);
-					if (!nano.IsNull()) {
-						stored.cost_nano = nano.GetValue<int64_t>();
-					} else if (!cost.IsNull()) {
-						stored.cost_nano = NanoCost(cost.GetValue<double>());
-					}
-					ledger.push_back(std::move(stored));
-					ledger_seq = std::max(ledger_seq, ledger.back().seq);
-				}
-			}
-		}
-		ledger_loaded = true;
-		ledger_loaded_path = path;
+	SyncCache(*this, path);
+	if (!path.empty() && !ledger_loaded) {
+		LoadLedger(*this);
 	}
 	if (row.kind.empty() && row.endpoint.empty() && !row.cache_hit) {
 		return;
@@ -813,6 +933,52 @@ bool RejectedStatus(int status) {
 	return status >= 400 && status <= 499 && status != 408 && status != 429;
 }
 
+string RedactSecrets(string text) {
+	auto replace_token = [](string &value, const string &prefix) {
+		for (size_t at = 0; (at = value.find(prefix, at)) != string::npos;) {
+			size_t end = at + prefix.size();
+			while (end < value.size()) {
+				unsigned char ch = static_cast<unsigned char>(value[end]);
+				if (!std::isalnum(ch) && ch != '-' && ch != '_') {
+					break;
+				}
+				end++;
+			}
+			value.replace(at, end - at, "[redacted]");
+			at += string("[redacted]").size();
+		}
+	};
+	replace_token(text, "sk-");
+	replace_token(text, "Bearer ");
+	return text;
+}
+
+string ProviderMessage(const string &body) {
+	if (body.empty()) {
+		return "";
+	}
+	try {
+		auto parsed = Json::Parse(body);
+		const Json *message = nullptr;
+		if (auto error = parsed.Find("error")) {
+			if (error->IsString()) {
+				return RedactSecrets(error->str);
+			}
+			if (error->IsObject()) {
+				message = error->Find("message");
+			}
+		}
+		if (!message) {
+			message = parsed.Find("message");
+		}
+		if (message && message->IsString()) {
+			return RedactSecrets(message->str);
+		}
+	} catch (const std::exception &) {
+	}
+	return "";
+}
+
 void RejectClientError(const FetchResult &result) {
 	if (!RejectedStatus(result.status)) {
 		return;
@@ -824,6 +990,18 @@ void RejectClientError(const FetchResult &result) {
 		detail = "forbidden";
 	} else if (result.status == 400) {
 		detail = "invalid request";
+	}
+	auto provider = ProviderMessage(result.body);
+	auto trimmed = provider;
+	auto start = trimmed.find_first_not_of(" \t\r\n");
+	auto stop = trimmed.find_last_not_of(" \t\r\n");
+	if (start != string::npos) {
+		trimmed = trimmed.substr(start, stop - start + 1);
+	} else {
+		trimmed.clear();
+	}
+	if (!trimmed.empty() && trimmed != "[redacted]") {
+		detail = trimmed;
 	}
 	throw InvalidInputException("rvbbit: OpenRouter rejected the request (HTTP " + std::to_string(result.status) +
 	                            "): " + detail);
@@ -921,11 +1099,16 @@ Json MockEmbeddings(const Json &request) {
 
 FetchResult MockPost(Engine &engine, const string &kind, const string &body) {
 	int status = 200;
+	string fail_body;
 	{
 		std::lock_guard<std::mutex> lock(engine.mu);
 		if (engine.fail_remaining > 0) {
 			engine.fail_remaining--;
 			status = engine.fail_status;
+			fail_body = engine.fail_body;
+			if (engine.fail_remaining == 0) {
+				engine.fail_body.clear();
+			}
 		}
 	}
 	FetchResult result;
@@ -949,6 +1132,7 @@ FetchResult MockPost(Engine &engine, const string &kind, const string &body) {
 	} else {
 		result.ok = false;
 		result.error = "HTTP status " + std::to_string(status);
+		result.body = std::move(fail_body);
 	}
 	return result;
 }
@@ -1211,13 +1395,13 @@ bool CacheGet(ClientContext &context, const string &key, string &payload_out) {
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
 	engine.cache_capacity = settings.cache_size;
+	SyncCache(engine, settings.cache_path);
 	if (engine.LookupL1(key, payload_out)) {
 		return true;
 	}
 	if (settings.cache_path.empty()) {
 		return false;
 	}
-	EnsureCache(engine, settings.cache_path);
 	bool found = false;
 	auto payload = QueryOne(*engine.cache_con, "SELECT payload FROM judgments WHERE cache_key = " + SqlQuote(key), found);
 	if (!found) {
@@ -1236,11 +1420,11 @@ void CachePut(ClientContext &context, const string &key, const string &payload) 
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
 	engine.cache_capacity = settings.cache_size;
+	SyncCache(engine, settings.cache_path);
 	engine.StoreL1(key, payload);
 	if (settings.cache_path.empty()) {
 		return;
 	}
-	EnsureCache(engine, settings.cache_path);
 	auto prepared = engine.cache_con->Prepare("INSERT OR REPLACE INTO judgments(cache_key, payload) VALUES (?, ?)");
 	if (prepared->HasError()) {
 		throw InvalidInputException("rvbbit persistent cache: " + prepared->GetError());
@@ -1262,14 +1446,14 @@ void CachePurge(ClientContext &context) {
 	auto settings = LoadSettings(context);
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
-	engine.lru.clear();
 	engine.hits = 0;
 	engine.misses = 0;
 	engine.l2_hits = 0;
+	SyncCache(engine, settings.cache_path);
+	engine.lru.clear();
 	if (settings.cache_path.empty()) {
 		return;
 	}
-	EnsureCache(engine, settings.cache_path);
 	ExecCache(*engine.cache_con, "DELETE FROM judgments");
 }
 
@@ -1318,14 +1502,16 @@ void MockReset() {
 	std::lock_guard<std::mutex> lock(engine.mu);
 	engine.fail_remaining = 0;
 	engine.fail_status = 500;
+	engine.fail_body.clear();
 	engine.noul_overrides.clear();
 }
 
-void MockFailNext(int32_t count, int32_t status) {
+void MockFailNext(int32_t count, int32_t status, string body) {
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
 	engine.fail_remaining = std::max(0, count);
 	engine.fail_status = status;
+	engine.fail_body = std::move(body);
 }
 
 void MockNoul(string state_substr, string instruction_substr, double score) {
@@ -1338,9 +1524,9 @@ bool SaveTree(ClientContext &context, const string &name, const string &tree_jso
 	auto settings = LoadSettings(context);
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
+	SyncCache(engine, settings.cache_path);
 	engine.trees[name] = tree_json;
 	if (!settings.cache_path.empty()) {
-		EnsureCache(engine, settings.cache_path);
 		auto prepared = engine.cache_con->Prepare("INSERT OR REPLACE INTO trees(name, tree_json) VALUES (?, ?)");
 		if (prepared->HasError()) {
 			throw InvalidInputException(prepared->GetError());
@@ -1358,6 +1544,7 @@ bool LoadTree(ClientContext &context, const string &name, string &tree_json_out)
 	auto settings = LoadSettings(context);
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
+	SyncCache(engine, settings.cache_path);
 	auto found = engine.trees.find(name);
 	if (found != engine.trees.end()) {
 		tree_json_out = found->second;
@@ -1366,7 +1553,6 @@ bool LoadTree(ClientContext &context, const string &name, string &tree_json_out)
 	if (settings.cache_path.empty()) {
 		return false;
 	}
-	EnsureCache(engine, settings.cache_path);
 	bool hit = false;
 	auto payload = QueryOne(*engine.cache_con, "SELECT tree_json FROM trees WHERE name = " + SqlQuote(name), hit);
 	if (!hit) {
@@ -1381,9 +1567,9 @@ bool DropTree(ClientContext &context, const string &name) {
 	auto settings = LoadSettings(context);
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
+	SyncCache(engine, settings.cache_path);
 	auto erased = engine.trees.erase(name) > 0;
 	if (!settings.cache_path.empty()) {
-		EnsureCache(engine, settings.cache_path);
 		ExecCache(*engine.cache_con, "DELETE FROM trees WHERE name = " + SqlQuote(name));
 		erased = true;
 	}
@@ -1512,13 +1698,15 @@ SpendSummary SpendSnapshot(ClientContext &context) {
 void LedgerReset(ClientContext &context) {
 	auto &engine = Engine::Get();
 	std::lock_guard<std::mutex> lock(engine.mu);
+	auto path = SettingString(context, "rvbbit_cache_path", "");
+	SyncCache(engine, path);
 	engine.ledger.clear();
 	engine.ledger_seq = 0;
-	auto path = SettingString(context, "rvbbit_cache_path", "");
+	engine.ledger_loaded = true;
+	engine.ledger_loaded_path = path;
 	if (path.empty()) {
 		return;
 	}
-	EnsureCache(engine, path);
 	auto dropped = engine.cache_con->Query("DELETE FROM ledger");
 	if (dropped->HasError()) {
 		throw InvalidInputException("rvbbit ledger: " + dropped->GetError());

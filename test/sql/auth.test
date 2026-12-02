@@ -192,3 +192,25 @@ query I
 SELECT count(*) FROM rvbbit.http_log() WHERE status = 401;
 ----
 1
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+statement ok
+SELECT rvbbit.mock_fail_next(1, 401, '{"error":{"message":"API key expired"}}');
+
+statement error
+SELECT rvbbit.truth('Please cancel my appointment', 'The customer explicitly asks to cancel');
+----
+API key expired
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+statement ok
+SELECT rvbbit.mock_fail_next(1, 401, '{"error":{"message":"rejected sk-or-v1-supersecretkey"}}');
+
+statement error
+SELECT rvbbit.truth('Please cancel my appointment', 'The customer explicitly asks to cancel');
+----
+rejected [redacted]

@@ -209,7 +209,7 @@ A group keeps at most 48 distinct texts. Each text is cut at 400 characters. Dup
 
 ## Usage ledger
 
-Every OpenRouter POST and every cache hit is a row. `recorded_at` is `TIMESTAMPTZ` (UTC), so it renders in the session time zone. The API key is not stored. A cache hit has `cost` 0, `cache_hit` true, and `endpoint` `cache`. Token counts and `cost` come from the provider `usage` object when it is present (`prompt_tokens` or `input_tokens`, `completion_tokens` or `output_tokens`, `cost`). `ledger().cost` and `spend().cost` are `DECIMAL(18,9)`. The spend total is the exact sum of the ledger rows. A cache file written with a naive `recorded_at` is still readable: those values are taken as UTC and rewritten as `TIMESTAMPTZ` on open.
+Every OpenRouter POST and every cache hit is a row. `recorded_at` is `TIMESTAMPTZ` (UTC), so it renders in the session time zone. The API key is not stored. A cache hit has `cost` 0, `cache_hit` true, and `endpoint` `cache`. Token counts and `cost` come from the provider `usage` object when it is present (`prompt_tokens` or `input_tokens`, `completion_tokens` or `output_tokens`, `cost`). `ledger().cost` and `spend().cost` are `DECIMAL(18,9)`. The spend total is the exact sum of the ledger rows. A cache file written with a naive `recorded_at` is still readable: those instants are copied across as UTC in the extension, without a timezone function, and the file is checkpointed so the next process does not replay the migration.
 
 ```sql
 SELECT kind, model, prompt_tokens, completion_tokens, cost, cache_hit, status
@@ -221,7 +221,7 @@ FROM rvbbit.spend();
 SELECT rvbbit.ledger_reset();
 ```
 
-Rows stay in memory for the process (the newest 10000). If `rvbbit_cache_path` is set, they are also appended to a `ledger` table in that DuckDB file and reloaded the next time the ledger is read.
+Rows stay in memory for the process (the newest 10000). If `rvbbit_cache_path` is set, they are also appended to a `ledger` table in that DuckDB file. Setting a different path checkpoints and closes the previous file, then loads the ledger from the new one.
 
 ## Embeddings
 

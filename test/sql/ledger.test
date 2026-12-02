@@ -112,3 +112,35 @@ query I
 SELECT cost FROM rvbbit.ledger() WHERE seq = 7;
 ----
 0.000000017
+
+# A second path replaces the in-memory ledger with that file.
+statement ok
+ATTACH '/tmp/rvbbit_other_ledger.duckdb' AS otherled;
+
+statement ok
+CREATE OR REPLACE TABLE otherled.ledger(
+    seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR,
+    prompt_tokens BIGINT, completion_tokens BIGINT, cost DOUBLE,
+    cache_hit BOOLEAN, latency_ms BIGINT, status INTEGER,
+    recorded_at TIMESTAMP);
+
+statement ok
+INSERT INTO otherled.ledger VALUES (
+    9, 'decision', 'other-model', 'https://example.test/other',
+    1, 1, 0.000000017, false, 1, 200, TIMESTAMP '2024-07-01 12:00:00');
+
+statement ok
+DETACH otherled;
+
+statement ok
+SET rvbbit_cache_path='/tmp/rvbbit_other_ledger.duckdb';
+
+query I
+SELECT count(*) FROM rvbbit.ledger() WHERE seq = 7;
+----
+0
+
+query I
+SELECT model FROM rvbbit.ledger() WHERE seq = 9;
+----
+other-model

@@ -157,6 +157,20 @@ void MockFailFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+void MockFailBodyFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		string body;
+		if (args.data[0].GetValue(row).IsNull() || args.data[1].GetValue(row).IsNull() ||
+		    !ArgString(args.data[2], row, body)) {
+			SetNull(result, row);
+			continue;
+		}
+		MockFailNext(args.data[0].GetValue(row).GetValue<int32_t>(), args.data[1].GetValue(row).GetValue<int32_t>(),
+		             std::move(body));
+		result.SetValue(row, Value::BOOLEAN(true));
+	}
+}
+
 void MockNoulFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		string state_text;
@@ -359,10 +373,17 @@ void RegisterSupport(ExtensionLoader &loader) {
 	loader.RegisterFunction(VolatileFun("http_log_reset", {}, LogicalType::BOOLEAN, HttpResetFunction));
 	loader.RegisterFunction(VolatileFun("max_post_batch", {}, LogicalType::BIGINT, MaxPostBatchFunction));
 	loader.RegisterFunction(VolatileFun("mock_reset", {}, LogicalType::BOOLEAN, MockResetFunction));
-	loader.RegisterFunction(VolatileFun(
+	ScalarFunctionSet mock_fail(Identifier("mock_fail_next"));
+	mock_fail.AddFunction(VolatileFun(
 	    "mock_fail_next",
 	    {FunctionParameter("count", LogicalType::INTEGER), FunctionParameter("status", LogicalType::INTEGER)},
 	    LogicalType::BOOLEAN, MockFailFunction));
+	mock_fail.AddFunction(VolatileFun(
+	    "mock_fail_next",
+	    {FunctionParameter("count", LogicalType::INTEGER), FunctionParameter("status", LogicalType::INTEGER),
+	     FunctionParameter("body", LogicalType::VARCHAR)},
+	    LogicalType::BOOLEAN, MockFailBodyFunction));
+	loader.RegisterFunction(mock_fail);
 	loader.RegisterFunction(VolatileFun(
 	    "mock_noul",
 	    {FunctionParameter("state_substr", LogicalType::VARCHAR),

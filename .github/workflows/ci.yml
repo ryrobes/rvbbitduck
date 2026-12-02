@@ -35,6 +35,9 @@ jobs:
           CXX: g++
           LINUX_CI_IN_DOCKER: 1
 
+      - name: Reopen a migrated ledger in a second process
+        run: bash ./scripts/ledger_reopen.sh
+
       - name: Real transport against a local server
         run: bash ./scripts/transport_smoke.sh
         env:

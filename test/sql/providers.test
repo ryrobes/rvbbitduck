@@ -1,0 +1,249 @@
+# name: test/sql/providers.test
+# description: raw addresses, named providers, cache scope, and ledger columns
+# group: [sql]
+
+require rvbbit
+
+statement ok
+SET rvbbit_transport='mock';
+
+statement ok
+SET rvbbit_ignore_env=true;
+
+statement ok
+SET rvbbit_embed_dim=8;
+
+statement ok
+SELECT rvbbit.cache_purge();
+
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+# A bare OpenRouter id is not a provider, even when it contains a slash.
+statement ok
+SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel');
+
+query III
+SELECT provider, base_host, model FROM rvbbit.ledger() WHERE NOT cache_hit;
+----
+openrouter	openrouter.ai	typesafe/jev-1.13
+
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SET rvbbit_decision_model='typesafe/jev:1.13';
+
+statement ok
+SELECT rvbbit.truth('please cancel the appointment', 'wants to cancel');
+
+query III
+SELECT provider, base_host, model FROM rvbbit.ledger() WHERE NOT cache_hit;
+----
+openrouter	openrouter.ai	typesafe/jev:1.13
+
+statement ok
+SET rvbbit_decision_model='';
+
+statement ok
+CREATE SECRET gpu (TYPE rvbbit_provider, BASE_URL 'http://3090:8000', API 'openai', KEY 'sk-gpu-secret', MAX_CONCURRENCY 2);
+
+statement ok
+CREATE SECRET other (TYPE rvbbit_provider, BASE_URL 'http://other:8000', API 'openai');
+
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+query I
+SELECT len(rvbbit.embed('please cancel the order', model := 'gpu:bge-m3'));
+----
+8
+
+query I
+SELECT len(rvbbit.embed('please cancel the order', model := 'other:bge-m3'));
+----
+8
+
+# Same text, two providers: two embedding calls, and the bodies carry the model id only.
+query I
+SELECT count(*) FROM rvbbit.http_log() WHERE kind = 'embed';
+----
+2
+
+query I
+SELECT count(*) FROM rvbbit.http_log()
+WHERE url LIKE '%/v1/embeddings'
+  AND position('sk-gpu-secret' IN url) = 0
+  AND position('sk-gpu-secret' IN body) = 0
+  AND position('gpu:bge-m3' IN body) = 0
+  AND position('bge-m3' IN body) > 0;
+----
+2
+
+query IIII
+SELECT provider, base_host, model, cost
+FROM rvbbit.ledger()
+WHERE NOT cache_hit
+ORDER BY provider;
+----
+gpu	3090:8000	bge-m3	0.000000000
+other	other:8000	bge-m3	0.000000000
+
+# Repeating one provider is a cache hit and does not call the other provider's rows.
+statement ok
+SELECT rvbbit.http_log_reset();
+
+query I
+SELECT len(rvbbit.embed('please cancel the order', model := 'gpu:bge-m3'));
+----
+8
+
+query I
+SELECT count(*) FROM rvbbit.http_log();
+----
+0
+
+query I
+SELECT count(*) > 0 FROM rvbbit.ledger() WHERE cache_hit AND provider = 'gpu' AND model = 'bge-m3';
+----
+true
+
+# A raw decision address keeps the key out of the ledger and the HTTP log.
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+query I
+SELECT rvbbit.truth(
+    'please cancel the appointment',
+    'the customer wants to cancel',
+    model := 'http://sk-raw-secret@192.168.1.50:8000/jev-local');
+----
+true
+
+query IIII
+SELECT provider, base_host, model, endpoint
+FROM rvbbit.ledger()
+WHERE NOT cache_hit;
+----
+raw	192.168.1.50:8000	jev-local	http://192.168.1.50:8000/api/alpha/decisions
+
+query I
+SELECT count(*) FROM rvbbit.http_log()
+WHERE position('sk-raw-secret' IN url) > 0 OR position('sk-raw-secret' IN body) > 0;
+----
+0
+
+query I
+SELECT count(*) FROM rvbbit.ledger()
+WHERE position('sk-raw-secret' IN endpoint) > 0 OR position('sk-raw-secret' IN model) > 0;
+----
+0
+
+# user:password userinfo uses the password as the key and still does not log it.
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+statement ok
+SELECT rvbbit.truth('please cancel', 'wants to cancel', model := 'http://user:sk-pass-secret@10.1.1.1:9/local-jev');
+
+query I
+SELECT endpoint FROM rvbbit.ledger() WHERE NOT cache_hit;
+----
+http://10.1.1.1:9/api/alpha/decisions
+
+query I
+SELECT count(*) FROM rvbbit.http_log() WHERE position('sk-pass-secret' IN url || body) > 0;
+----
+0
+
+statement error
+SELECT rvbbit.truth('please cancel', 'wants to cancel', model := 'http://192.168.1.50:8000/jev?token=sk-query');
+----
+query string
+
+# Chat on an OpenAI-style provider uses /v1/chat/completions and omits OpenRouter reasoning.
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+statement ok
+SET rvbbit_chat_model='gpu:llama';
+
+query I
+SELECT rvbbit.sentiment('thanks for the help today');
+----
+positive
+
+query II
+SELECT model, endpoint FROM rvbbit.ledger() WHERE kind = 'chat' AND NOT cache_hit;
+----
+llama	http://3090:8000/v1/chat/completions
+
+query I
+SELECT count(*) FROM rvbbit.http_log() WHERE position('"reasoning"' IN body) > 0;
+----
+0
+
+statement ok
+SET rvbbit_chat_model='';
+
+# An OpenAI provider has no decisions endpoint until DECISIONS is set.
+statement ok
+SET rvbbit_decision_model='gpu:jev';
+
+statement error
+SELECT rvbbit.truth('please cancel', 'wants to cancel');
+----
+no decisions endpoint
+
+statement ok
+CREATE SECRET box (TYPE rvbbit_provider, BASE_URL 'http://box:9', API 'openai', DECISIONS true);
+
+statement ok
+SET rvbbit_decision_model='box:jev-local';
+
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.truth('please cancel', 'wants to cancel');
+
+query I
+SELECT endpoint FROM rvbbit.ledger() WHERE NOT cache_hit;
+----
+http://box:9/api/alpha/decisions
+
+statement ok
+SET rvbbit_decision_model='';
+
+statement error
+SELECT rvbbit.embed('hello', model := 'missing:bge');
+----
+no provider secret
+
+statement ok
+CREATE SECRET badcon (TYPE rvbbit_provider, BASE_URL 'http://bad:9', API 'openai', MAX_CONCURRENCY 0);
+
+statement error
+SELECT rvbbit.embed('hello', model := 'badcon:bge');
+----
+MAX_CONCURRENCY
+
+statement error
+SELECT rvbbit.embed('hello', model := 'http://host/');
+----
+model id

@@ -19,6 +19,7 @@ set(EXTENSION_SOURCES
     src/json_mini.cpp
     src/http_curl.cpp
     src/engine.cpp
+    src/providers.cpp
     src/decisions.cpp
     src/llm.cpp
     src/operators.cpp

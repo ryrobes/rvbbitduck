@@ -15,8 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 DECISIONS = {"/api/alpha/decisions"}
-CHAT = {"/api/v1/chat/completions"}
-EMBED = {"/api/v1/embeddings"}
+CHAT = {"/api/v1/chat/completions", "/v1/chat/completions"}
+EMBED = {"/api/v1/embeddings", "/v1/embeddings"}
 state = {"decisions": 0}
 lock = threading.Lock()
 

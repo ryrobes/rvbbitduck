@@ -69,6 +69,27 @@ unique_ptr<BaseSecret> CreateOpenRouterSecret(ClientContext &, CreateSecretInput
 	return std::move(secret);
 }
 
+unique_ptr<BaseSecret> CreateProviderSecret(ClientContext &, CreateSecretInput &input) {
+	vector<string> scope = input.scope.empty() ? vector<string> {"rvbbit_provider"} : input.scope;
+	auto secret = make_uniq<KeyValueSecret>(std::move(scope), input.type, input.provider, input.name);
+	secret->TrySetValue("base_url", input);
+	secret->TrySetValue("api", input);
+	secret->TrySetValue("key", input);
+	secret->TrySetValue("api_key", input);
+	secret->TrySetValue("max_concurrency", input);
+	secret->TrySetValue("decisions", input);
+	auto key = secret->TryGetValue(Identifier("key"), false);
+	if (key.IsNull()) {
+		auto api_key = secret->TryGetValue(Identifier("api_key"), false);
+		if (!api_key.IsNull()) {
+			secret->secret_map[Identifier("key")] = api_key;
+		}
+	}
+	secret->redact_keys.insert(Identifier("key"));
+	secret->redact_keys.insert(Identifier("api_key"));
+	return std::move(secret);
+}
+
 void RegisterSecret(ExtensionLoader &loader) {
 	SecretType secret_type;
 	secret_type.name = "openrouter";
@@ -88,6 +109,24 @@ void RegisterSecret(ExtensionLoader &loader) {
 	function.named_parameters["embed_model"] = LogicalType::VARCHAR;
 	function.named_parameters["embed_dim"] = LogicalType::INTEGER;
 	loader.RegisterFunction(function);
+
+	SecretType provider_type;
+	provider_type.name = "rvbbit_provider";
+	provider_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+	provider_type.default_provider = "config";
+	loader.RegisterSecretType(provider_type);
+
+	CreateSecretFunction provider;
+	provider.secret_type = "rvbbit_provider";
+	provider.provider = "config";
+	provider.function = CreateProviderSecret;
+	provider.named_parameters["base_url"] = LogicalType::VARCHAR;
+	provider.named_parameters["api"] = LogicalType::VARCHAR;
+	provider.named_parameters["key"] = LogicalType::VARCHAR;
+	provider.named_parameters["api_key"] = LogicalType::VARCHAR;
+	provider.named_parameters["max_concurrency"] = LogicalType::INTEGER;
+	provider.named_parameters["decisions"] = LogicalType::BOOLEAN;
+	loader.RegisterFunction(provider);
 }
 
 void VersionFunction(DataChunk &args, ExpressionState &, Vector &result) {
@@ -274,10 +313,11 @@ unique_ptr<FunctionData> LedgerBind(ClientContext &, TableFunctionBindInput &, v
 	         Identifier("cache_hit"),
 	         Identifier("latency_ms"),
 	         Identifier("status"),
-	         Identifier("recorded_at")};
+	         Identifier("recorded_at"), Identifier("provider"), Identifier("base_host")};
 	return_types = {LogicalType::BIGINT,  LogicalType::VARCHAR,   LogicalType::VARCHAR, LogicalType::VARCHAR,
 	                LogicalType::BIGINT,  LogicalType::BIGINT,    LogicalType::DECIMAL(18, 9), LogicalType::BOOLEAN,
-	                LogicalType::BIGINT,  LogicalType::INTEGER,   LogicalType::TIMESTAMP_TZ};
+	                LogicalType::BIGINT,  LogicalType::INTEGER,   LogicalType::TIMESTAMP_TZ, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR};
 	return make_uniq<TableFunctionData>();
 }
 
@@ -307,6 +347,8 @@ void LedgerScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 		} else {
 			output.data[10].SetValue(count, Value::TIMESTAMPTZ(timestamp_tz_t(row.recorded_at)));
 		}
+		output.data[11].SetValue(count, Value(row.provider));
+		output.data[12].SetValue(count, Value(row.base_host));
 		count++;
 	}
 	output.SetCardinalityUnsafe(count);
@@ -421,14 +463,23 @@ void LoadInternal(ExtensionLoader &loader) {
 	                          "OpenRouter origin, or another gateway that speaks the same paths. Empty uses the secret "
 	                          "or https://openrouter.ai.",
 	                          LogicalType::VARCHAR, Value(""));
-	config.AddExtensionOption(Identifier("rvbbit_decision_model"), "Overrides the Jev model. Empty uses the secret or "
-	                                                               "typesafe/jev-1.13.",
+	config.AddExtensionOption(Identifier("rvbbit_decision_model"),
+	                          "Overrides the Jev model. A bare id stays on OpenRouter. name:model uses a "
+	                          "rvbbit_provider secret. http(s)://host:port/model is a raw address. Empty uses the "
+	                          "secret or typesafe/jev-1.13.",
 	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption(Identifier("rvbbit_chat_model"),
-	                          "Overrides the chat model. Empty uses the secret or openai/gpt-6-luna.",
+	                          "Overrides the chat model. Same address forms as rvbbit_decision_model. Empty uses the "
+	                          "secret or openai/gpt-6-luna.",
 	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption(Identifier("rvbbit_embed_model"),
-	                          "Overrides the embeddings model. Empty uses the secret or voyageai/voyage-4.",
+	                          "Overrides the embeddings model. A bare id stays on OpenRouter. name:model uses a "
+	                          "rvbbit_provider secret. http(s)://host:port/model is a raw address. Empty uses the "
+	                          "secret or voyageai/voyage-4.",
+	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption(Identifier("rvbbit_vision_model"),
+	                          "Overrides locate's model. Empty keeps typesafe/jev-1.14 on OpenRouter. Same address "
+	                          "forms as the other model settings.",
 	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption(Identifier("rvbbit_embed_dim"),
 	                          "Embedding length. 0 uses the secret or 1024 (voyage-4). Must match the model.",

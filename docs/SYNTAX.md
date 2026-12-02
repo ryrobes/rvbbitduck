@@ -254,7 +254,7 @@ JOIN docs d
 NEAREST 1 BY SIMILARITY array_cosine_similarity(q.embedding, d.embedding);
 ```
 
-`array_cosine_similarity` wants `FLOAT[N]`, and so does an HNSW index. `rvbbit.embed_index` adds or fills that column. It embeds through `rvbbit.embed`, so the cache and the per-chunk dedupe still apply. When `vss` is loaded it also creates a cosine HNSW index. When `vss` is not loaded it says so and leaves search as a brute-force `NEAREST` join.
+The model string may be a bare OpenRouter id, a `name:model` provider, or a raw `http://host:port/model` address. See [FUNCTIONS.md](FUNCTIONS.md). `array_cosine_similarity` wants `FLOAT[N]`, and so does an HNSW index. `rvbbit.embed_index` adds or fills that column. It embeds through `rvbbit.embed`, so the cache and the per-chunk dedupe still apply. When `vss` is loaded it also creates a cosine HNSW index. When `vss` is not loaded it says so and leaves search as a brute-force `NEAREST` join.
 
 ```sql
 INSTALL vss;   -- once

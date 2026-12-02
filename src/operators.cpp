@@ -161,7 +161,7 @@ string ChatContentOf(const string &response, string &error) {
 }
 
 string ChatBody(const Operator &op, const string &model, const string &system, const string &user,
-                 const string &reasoning) {
+                 const string &reasoning, bool include_reasoning = true) {
 	Json messages = Json::Array();
 	Json system_message = Json::Object();
 	system_message.Set("role", Json::String("system"));
@@ -176,7 +176,9 @@ string ChatBody(const Operator &op, const string &model, const string &system, c
 	body.Set("messages", std::move(messages));
 	body.Set("temperature", Json::Number(op.has_temperature ? op.temperature : 0));
 	body.Set("max_tokens", Json::Number(op.max_tokens));
-	SetReasoning(body, reasoning);
+	if (include_reasoning) {
+		SetReasoning(body, reasoning);
+	}
 	return body.Dump();
 }
 
@@ -196,11 +198,12 @@ struct Work {
 
 Work Chat(ClientContext &context, const Operator &op, const string &model, const string &system, const string &user) {
 	auto settings = LoadSettings(context);
-	auto request = ChatBody(op, model, system, user, settings.reasoning);
+	auto target = ResolveRole(context, "chat", model);
+	auto request = ChatBody(op, target.model_id, system, user, settings.reasoning, target.api != "openai");
 	int attempts = std::max(1, settings.max_retries + 1);
 	Work work;
 	for (int attempt = 1; attempt <= attempts; attempt++) {
-		auto fetched = FetchPost(context, "chat", {request});
+		auto fetched = FetchPost(context, "chat", {request}, target);
 		if (fetched.empty() || !fetched[0].ok) {
 			work.error = fetched.empty() ? "chat failed" : fetched[0].error;
 			work.ok = false;
@@ -672,10 +675,10 @@ bool Typed(const Operator &op, const Work &work, Vector &result, idx_t row) {
 	return true;
 }
 
-string FinalCacheKey(const Operator &op, const Json &inputs, const string &model) {
-	return Md5Hex("operator\n" + op.name + "\n" + model + "\n" + op.system_prompt + "\n" + op.user_prompt + "\n" +
-	              op.parser + "\n" + op.steps + "\n" + op.retry + "\n" + op.wards + "\n" + op.takes + "\n" +
-	              inputs.Dump());
+string FinalCacheKey(const Operator &op, const Json &inputs, const ResolvedTarget &target) {
+	return Md5Hex("operator\n" + target.Scope() + "\n" + target.model_id + "\n" + op.name + "\n" + op.system_prompt +
+	              "\n" + op.user_prompt + "\n" + op.parser + "\n" + op.steps + "\n" + op.retry + "\n" + op.wards +
+	              "\n" + op.takes + "\n" + inputs.Dump());
 }
 
 void ExecuteOne(ClientContext &context, const Operator &op, const Json &inputs, Vector &result, idx_t row) {
@@ -687,18 +690,19 @@ void ExecuteOne(ClientContext &context, const Operator &op, const Json &inputs, 
 	if (!op.wards.empty() && !Wards(op.wards, "pre", "", inputs, blocking) && blocking) {
 		throw InvalidInputException("input rejected by a blocking pre-ward");
 	}
-	auto model = OperatorModel(context, op);
+	auto requested = OperatorModel(context, op);
+	auto target = ResolveRole(context, "chat", requested);
 	string cached;
-	auto key = FinalCacheKey(op, inputs, model);
+	auto key = FinalCacheKey(op, inputs, target);
 	if (CacheGet(context, key, cached)) {
-		RecordCacheHit(context, "chat", model);
+		RecordCacheHit(context, "chat", target.model_id, target.provider, target.host);
 		Work hit;
 		hit.ok = true;
 		hit.output = cached;
 		Typed(op, hit, result, row);
 		return;
 	}
-	auto work = ExecuteAttempt(context, op, inputs, "", model);
+	auto work = ExecuteAttempt(context, op, inputs, "", requested);
 	work = ApplyRetry(context, op, inputs, std::move(work));
 	if (!op.wards.empty()) {
 		if (!Wards(op.wards, "post", work.output, inputs, blocking) && blocking) {
@@ -763,7 +767,7 @@ void RunNamed(const string &name, DataChunk &args, ExpressionState &state, Vecto
 		}
 		return;
 	}
-	auto model = OperatorModel(context, op);
+	auto target = ResolveRole(context, "chat", OperatorModel(context, op));
 	auto reasoning = LoadSettings(context).reasoning;
 	struct Item {
 		idx_t row;
@@ -783,10 +787,10 @@ void RunNamed(const string &name, DataChunk &args, ExpressionState &state, Vecto
 		if (!op.wards.empty() && !Wards(op.wards, "pre", "", inputs, blocking) && blocking) {
 			throw InvalidInputException("input rejected by a blocking pre-ward");
 		}
-		auto key = FinalCacheKey(op, inputs, model);
+		auto key = FinalCacheKey(op, inputs, target);
 		string cached;
 		if (CacheGet(context, key, cached)) {
-			RecordCacheHit(context, "chat", model);
+			RecordCacheHit(context, "chat", target.model_id, target.provider, target.host);
 			Work hit;
 			hit.ok = true;
 			hit.output = cached;
@@ -794,7 +798,9 @@ void RunNamed(const string &name, DataChunk &args, ExpressionState &state, Vecto
 			continue;
 		}
 		auto user = Render(op.user_prompt, inputs, nullptr, "", 1);
-		pending.push_back(Item {row, std::move(inputs), ChatBody(op, model, op.system_prompt, user, reasoning), key});
+		pending.push_back(Item {row, std::move(inputs),
+		                        ChatBody(op, target.model_id, op.system_prompt, user, reasoning, target.api != "openai"),
+		                        key});
 	}
 	if (pending.empty()) {
 		return;
@@ -804,7 +810,7 @@ void RunNamed(const string &name, DataChunk &args, ExpressionState &state, Vecto
 	for (auto &item : pending) {
 		bodies.push_back(item.body);
 	}
-	auto fetched = FetchPost(context, "chat", bodies);
+	auto fetched = FetchPost(context, "chat", bodies, target);
 	vector<idx_t> retry;
 	for (idx_t i = 0; i < pending.size(); i++) {
 		Work work;
@@ -829,7 +835,7 @@ void RunNamed(const string &name, DataChunk &args, ExpressionState &state, Vecto
 	for (auto index : retry) {
 		again.push_back(pending[index].body);
 	}
-	auto second = FetchPost(context, "chat", again);
+	auto second = FetchPost(context, "chat", again, target);
 	for (idx_t n = 0; n < retry.size(); n++) {
 		auto &item = pending[retry[n]];
 		Work work;
@@ -1365,57 +1371,70 @@ vector<string> EvaluateOperators(ClientContext &context, vector<OperatorCall> ca
 		idx_t index;
 		string key;
 		string body;
+		ResolvedTarget target;
 	};
 	vector<Pending> pending;
 	for (idx_t i = 0; i < calls.size(); i++) {
 		auto op = CopyOf(calls[i].name);
-		auto model = OperatorModel(context, op);
-		auto key = FinalCacheKey(op, calls[i].inputs, model);
+		auto target = ResolveRole(context, "chat", OperatorModel(context, op));
+		auto key = FinalCacheKey(op, calls[i].inputs, target);
 		string cached;
 		if (CacheGet(context, key, cached)) {
-			RecordCacheHit(context, "chat", model);
+			RecordCacheHit(context, "chat", target.model_id, target.provider, target.host);
 			outputs[i] = std::move(cached);
 			continue;
 		}
 		auto user = Render(op.user_prompt, calls[i].inputs, nullptr, "", 1);
-		pending.push_back(Pending {i, std::move(key), ChatBody(op, model, op.system_prompt, user, reasoning)});
+		pending.push_back(Pending {i, std::move(key),
+		                           ChatBody(op, target.model_id, op.system_prompt, user, reasoning, target.api != "openai"),
+		                           std::move(target)});
 	}
-	if (pending.empty()) {
-		return outputs;
-	}
-	auto finish = [&](const vector<FetchResult> &fetched) {
-		vector<Pending> again;
-		for (idx_t n = 0; n < pending.size(); n++) {
-			if (n >= fetched.size() || !fetched[n].ok) {
-				throw InvalidInputException(n >= fetched.size() ? "aggregate operator failed" : fetched[n].error);
-			}
-			string error;
-			auto output = ChatContentOf(fetched[n].body, error);
-			if (!error.empty() || output.empty()) {
-				again.push_back(std::move(pending[n]));
-				continue;
-			}
-			CachePut(context, pending[n].key, output);
-			outputs[pending[n].index] = std::move(output);
-		}
-		pending = std::move(again);
-	};
-	vector<string> bodies;
-	bodies.reserve(pending.size());
-	for (auto &item : pending) {
-		bodies.push_back(item.body);
-	}
-	finish(FetchPost(context, "chat", bodies));
-	if (!pending.empty()) {
-		bodies.clear();
+	while (!pending.empty()) {
+		auto target = pending.front().target;
+		vector<Pending> group;
+		vector<Pending> later;
 		for (auto &item : pending) {
+			if (item.target.provider == target.provider && item.target.base_url == target.base_url &&
+			    item.target.model_id == target.model_id) {
+				group.push_back(std::move(item));
+			} else {
+				later.push_back(std::move(item));
+			}
+		}
+		auto finish = [&](const vector<FetchResult> &fetched) {
+			vector<Pending> again;
+			for (idx_t n = 0; n < group.size(); n++) {
+				if (n >= fetched.size() || !fetched[n].ok) {
+					throw InvalidInputException(n >= fetched.size() ? "aggregate operator failed" : fetched[n].error);
+				}
+				string error;
+				auto output = ChatContentOf(fetched[n].body, error);
+				if (!error.empty() || output.empty()) {
+					again.push_back(std::move(group[n]));
+					continue;
+				}
+				CachePut(context, group[n].key, output);
+				outputs[group[n].index] = std::move(output);
+			}
+			group = std::move(again);
+		};
+		vector<string> bodies;
+		for (auto &item : group) {
 			bodies.push_back(item.body);
 		}
-		finish(FetchPost(context, "chat", bodies));
-	}
-	if (!pending.empty()) {
-		throw InvalidInputException(
-		    "chat response content was empty. rvbbit_reasoning defaults to disabled so the token budget is not spent on reasoning.");
+		finish(FetchPost(context, "chat", bodies, target));
+		if (!group.empty()) {
+			bodies.clear();
+			for (auto &item : group) {
+				bodies.push_back(item.body);
+			}
+			finish(FetchPost(context, "chat", bodies, target));
+		}
+		if (!group.empty()) {
+			throw InvalidInputException(
+			    "chat response content was empty. rvbbit_reasoning defaults to disabled so the token budget is not spent on reasoning.");
+		}
+		pending = std::move(later);
 	}
 	return outputs;
 }

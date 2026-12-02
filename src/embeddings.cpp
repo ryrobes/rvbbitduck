@@ -72,8 +72,8 @@ string ApplyModePrefix(const string &text, const string &mode, const string &mod
 	return string(prefix) + text;
 }
 
-string EmbedCacheKey(const string &model, int32_t dim, const string &text) {
-	return Md5Hex("embed\n" + model + "\n" + std::to_string(dim) + "\n" + text);
+string EmbedCacheKey(const ResolvedTarget &target, int32_t dim, const string &text) {
+	return Md5Hex("embed\n" + target.Scope() + "\n" + target.model_id + "\n" + std::to_string(dim) + "\n" + text);
 }
 
 vector<double> ParseVector(const string &payload) {
@@ -148,9 +148,11 @@ vector<string> TextsOf(const Value &value, const char *what) {
 
 //! One embeddings POST per chunk of unique misses. Cache key includes the
 //! mode prefix, model, and dimension, matching Calliope's embed_one.
-vector<vector<double>> EmbedTexts(ClientContext &context, const vector<string> &texts, const string &mode) {
+vector<vector<double>> EmbedTexts(ClientContext &context, const vector<string> &texts, const string &mode,
+                                 const string &model_override = "") {
 	auto settings = LoadSettings(context);
 	auto provider = ResolveProvider(context, settings);
+	auto target = ResolveRole(context, "embed", model_override);
 	if (provider.embed_dim < 2 || provider.embed_dim > 4096) {
 		throw InvalidInputException("rvbbit_embed_dim must be between 2 and 4096");
 	}
@@ -163,10 +165,10 @@ vector<vector<double>> EmbedTexts(ClientContext &context, const vector<string> &
 		if (Trim(texts[row]).empty()) {
 			throw InvalidInputException("text to embed must not be empty");
 		}
-		prepared[row] = ApplyModePrefix(texts[row], mode, provider.embed_model);
+		prepared[row] = ApplyModePrefix(texts[row], mode, target.model_id);
 		string cached;
-		if (CacheGet(context, EmbedCacheKey(provider.embed_model, provider.embed_dim, prepared[row]), cached)) {
-			RecordCacheHit(context, "embed", provider.embed_model);
+		if (CacheGet(context, EmbedCacheKey(target, provider.embed_dim, prepared[row]), cached)) {
+			RecordCacheHit(context, "embed", target.model_id, target.provider, target.host);
 			vectors[row] = ParseVector(cached);
 			ready[row] = 1;
 			continue;
@@ -184,10 +186,10 @@ vector<vector<double>> EmbedTexts(ClientContext &context, const vector<string> &
 			input.arr.push_back(Json::String(missing[i]));
 		}
 		Json body = Json::Object();
-		body.Set("model", Json::String(provider.embed_model));
+		body.Set("model", Json::String(target.model_id));
 		body.Set("input", std::move(input));
 		body.Set("dimensions", Json::Number(provider.embed_dim));
-		auto fetched = FetchPost(context, "embed", {body.Dump()});
+		auto fetched = FetchPost(context, "embed", {body.Dump()}, target);
 		if (fetched.empty() || !fetched[0].ok) {
 			string message = fetched.empty() ? "embedding request failed" : fetched[0].error;
 			throw InvalidInputException("rvbbit.embed: " + message);
@@ -228,7 +230,7 @@ vector<vector<double>> EmbedTexts(ClientContext &context, const vector<string> &
 				values.push_back(number.num);
 			}
 			auto &text = missing[start + slot];
-			CachePut(context, EmbedCacheKey(provider.embed_model, provider.embed_dim, text), DumpVector(values));
+			CachePut(context, EmbedCacheKey(target, provider.embed_dim, text), DumpVector(values));
 			for (auto row : rows_for[text]) {
 				vectors[row] = values;
 				ready[row] = 1;
@@ -253,31 +255,38 @@ void EmbedFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	vector<string> texts(args.size());
 	vector<string> modes(args.size(), "");
+	vector<string> models(args.size());
 	vector<char> live(args.size(), 0);
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!ArgString(args.data[0], row, texts[row])) {
 			SetNull(result, row);
 			continue;
 		}
-		if (args.ColumnCount() > 1) {
+		if (args.ColumnCount() > 1 && !args.data[1].GetValue(row).IsNull()) {
 			ArgString(args.data[1], row, modes[row]);
+		}
+		if (args.ColumnCount() > 2 && !args.data[2].GetValue(row).IsNull()) {
+			models[row] = StringValue::Get(args.data[2].GetValue(row));
 		}
 		live[row] = 1;
 	}
-	//! Mode prefixes change the cache key, so each distinct mode is its own batch.
+	//! Mode prefixes and the provider change the cache key, so each pair is its own batch.
 	unordered_map<string, vector<idx_t>> by_mode;
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (live[row]) {
-			by_mode[modes[row]].push_back(row);
+			by_mode[modes[row] + "\n" + models[row]].push_back(row);
 		}
 	}
 	for (auto &entry : by_mode) {
+		auto split = entry.first.find('\n');
+		auto mode = entry.first.substr(0, split);
+		auto model = entry.first.substr(split + 1);
 		vector<string> batch;
 		batch.reserve(entry.second.size());
 		for (auto row : entry.second) {
 			batch.push_back(texts[row]);
 		}
-		auto vectors = EmbedTexts(context, batch, entry.first);
+		auto vectors = EmbedTexts(context, batch, mode, model);
 		for (idx_t i = 0; i < entry.second.size(); i++) {
 			result.SetValue(entry.second[i], VectorValue(vectors[i]));
 		}
@@ -947,7 +956,8 @@ void RegisterEmbeddingFunctions(ExtensionLoader &loader) {
 	auto varchar_list = LogicalType::LIST(LogicalType::VARCHAR);
 	loader.RegisterFunction(EmbedFun(
 	    "embed",
-	    {FunctionParameter("text", LogicalType::VARCHAR), FunctionParameter("mode", LogicalType::VARCHAR, Value(""))},
+	    {FunctionParameter("text", LogicalType::VARCHAR), FunctionParameter("mode", LogicalType::VARCHAR, Value("")),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    float_list, EmbedFunction));
 	loader.RegisterFunction(EmbedFun(
 	    "similarity",

@@ -40,7 +40,8 @@ Json Message(const string &role, const string &content) {
 	return message;
 }
 
-string ChatBody(const string &model, const string &system, const string &user, int max_tokens, const string &reasoning) {
+string ChatBody(const string &model, const string &system, const string &user, int max_tokens, const string &reasoning,
+                bool include_reasoning) {
 	Json messages = Json::Array();
 	messages.arr.push_back(Message("system", system));
 	messages.arr.push_back(Message("user", user));
@@ -49,8 +50,14 @@ string ChatBody(const string &model, const string &system, const string &user, i
 	body.Set("messages", std::move(messages));
 	body.Set("temperature", Json::Number(0));
 	body.Set("max_tokens", Json::Number(max_tokens));
-	SetReasoning(body, reasoning);
+	if (include_reasoning) {
+		SetReasoning(body, reasoning);
+	}
 	return body.Dump();
+}
+
+string ChatCacheKey(const ResolvedTarget &target, const string &body) {
+	return Md5Hex("chat\n" + target.Scope() + "\n" + body);
 }
 
 string ChatContent(const string &response, string &error) {
@@ -120,7 +127,8 @@ string ApplyParser(ChatParser parser, const string &content, bool &ok) {
 	return content;
 }
 
-unordered_map<string, string> ResolveChats(ClientContext &context, const vector<string> &bodies) {
+unordered_map<string, string> ResolveChats(ClientContext &context, const vector<string> &bodies,
+                                             const ResolvedTarget &target) {
 	unordered_map<string, string> resolved;
 	vector<string> missing;
 	for (auto &body : bodies) {
@@ -128,15 +136,15 @@ unordered_map<string, string> ResolveChats(ClientContext &context, const vector<
 			continue;
 		}
 		string cached;
-		if (CacheGet(context, Md5Hex(string("chat\n") + body), cached)) {
-			RecordCacheHit(context, "chat", RequestModel(body));
+		if (CacheGet(context, ChatCacheKey(target, body), cached)) {
+			RecordCacheHit(context, "chat", RequestModel(body), target.provider, target.host);
 			resolved[body] = std::move(cached);
 		} else {
 			missing.push_back(body);
 		}
 	}
 	if (!missing.empty()) {
-		auto fetched = FetchPost(context, "chat", missing);
+		auto fetched = FetchPost(context, "chat", missing, target);
 		vector<string> retry;
 		for (idx_t i = 0; i < missing.size(); i++) {
 			if (!fetched[i].ok) {
@@ -148,11 +156,11 @@ unordered_map<string, string> ResolveChats(ClientContext &context, const vector<
 				retry.push_back(missing[i]);
 				continue;
 			}
-			CachePut(context, Md5Hex(string("chat\n") + missing[i]), content);
+			CachePut(context, ChatCacheKey(target, missing[i]), content);
 			resolved[missing[i]] = content;
 		}
 		if (!retry.empty()) {
-			auto again = FetchPost(context, "chat", retry);
+			auto again = FetchPost(context, "chat", retry, target);
 			for (idx_t i = 0; i < retry.size(); i++) {
 				if (i >= again.size() || !again[i].ok) {
 					continue;
@@ -163,7 +171,7 @@ unordered_map<string, string> ResolveChats(ClientContext &context, const vector<
 					throw InvalidInputException(
 					    "chat response content was empty. rvbbit_reasoning defaults to disabled so the token budget is not spent on reasoning.");
 				}
-				CachePut(context, Md5Hex(string("chat\n") + retry[i]), content);
+				CachePut(context, ChatCacheKey(target, retry[i]), content);
 				resolved[retry[i]] = content;
 			}
 		}
@@ -171,16 +179,15 @@ unordered_map<string, string> ResolveChats(ClientContext &context, const vector<
 	return resolved;
 }
 
-void RunChat(DataChunk &args, ExpressionState &state, Vector &result, ChatParser parser,
+void RunChat(DataChunk &args, ExpressionState &state, Vector &result, ChatParser parser, idx_t input_columns,
              const std::function<string(const vector<string> &, int &)> &prompt) {
 	auto &context = state.GetContext();
-	auto provider = ResolveProvider(context, LoadSettings(context));
 	vector<string> bodies(args.size());
 	vector<char> live(args.size(), 0);
 	for (idx_t row = 0; row < args.size(); row++) {
 		vector<string> inputs;
 		bool any_null = false;
-		for (idx_t col = 0; col < args.ColumnCount(); col++) {
+		for (idx_t col = 0; col < input_columns && col < args.ColumnCount(); col++) {
 			string value;
 			if (!ArgString(args.data[col], row, value)) {
 				any_null = true;
@@ -207,7 +214,7 @@ void RunChat(DataChunk &args, ExpressionState &state, Vector &result, ChatParser
 	for (idx_t row = 0; row < args.size(); row++) {
 		vector<string> inputs;
 		bool any_null = false;
-		for (idx_t col = 0; col < args.ColumnCount(); col++) {
+		for (idx_t col = 0; col < input_columns && col < args.ColumnCount(); col++) {
 			string value;
 			if (!ArgString(args.data[col], row, value)) {
 				any_null = true;
@@ -229,6 +236,11 @@ void RunChat(DataChunk &args, ExpressionState &state, Vector &result, ChatParser
 		// the returned string is "system\n\x1euser" so one function builds both.
 		live[row] = 1;
 	}
+	struct ChatBatch {
+		ResolvedTarget target;
+		vector<idx_t> rows;
+	};
+	vector<ChatBatch> batches;
 	vector<string> requests(args.size());
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!live[row]) {
@@ -248,15 +260,40 @@ void RunChat(DataChunk &args, ExpressionState &state, Vector &result, ChatParser
 			max_tokens = std::stoi(user.substr(max_pos + 2));
 			user = user.substr(0, max_pos);
 		}
-		requests[row] = ChatBody(provider.chat_model, system, user, max_tokens, LoadSettings(context).reasoning);
-	}
-	vector<string> needed;
-	for (idx_t row = 0; row < args.size(); row++) {
-		if (live[row]) {
-			needed.push_back(requests[row]);
+		string model_override;
+		if (input_columns < args.ColumnCount() && !args.data[input_columns].GetValue(row).IsNull()) {
+			model_override = Trim(StringValue::Get(args.data[input_columns].GetValue(row)));
+		}
+		auto target = ResolveRole(context, "chat", model_override);
+		requests[row] = ChatBody(target.model_id, system, user, max_tokens, LoadSettings(context).reasoning,
+		                         target.api != "openai");
+		bool found = false;
+		for (auto &batch : batches) {
+			if (batch.target.provider == target.provider && batch.target.base_url == target.base_url &&
+			    batch.target.model_id == target.model_id) {
+				batch.rows.push_back(row);
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			ChatBatch batch;
+			batch.target = std::move(target);
+			batch.rows.push_back(row);
+			batches.push_back(std::move(batch));
 		}
 	}
-	auto resolved = needed.empty() ? unordered_map<string, string> {} : ResolveChats(context, needed);
+	unordered_map<string, string> resolved;
+	for (auto &batch : batches) {
+		vector<string> needed;
+		for (auto row : batch.rows) {
+			needed.push_back(requests[row]);
+		}
+		auto part = ResolveChats(context, needed, batch.target);
+		for (auto &entry : part) {
+			resolved[entry.first] = std::move(entry.second);
+		}
+	}
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!live[row]) {
 			continue;
@@ -287,7 +324,7 @@ string Pack(const string &system, const string &user, int max_tokens) {
 }
 
 void PromptFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	RunChat(args, state, result, ChatParser::TEXT, [](const vector<string> &inputs, int &) {
+	RunChat(args, state, result, ChatParser::TEXT, 2, [](const vector<string> &inputs, int &) {
 		return Pack("You follow the instruction exactly. Return only the requested answer, with no preamble.",
 		            "INSTRUCTION: " + inputs[1] + "\n\nTEXT: " + inputs[0], 800);
 	});
@@ -307,7 +344,8 @@ ScalarFunction VolatileFun(const string &name, std::initializer_list<FunctionPar
 void RegisterLlmFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(VolatileFun(
 	    "prompt",
-	    {FunctionParameter("text", LogicalType::VARCHAR), FunctionParameter("instruction", LogicalType::VARCHAR)},
+	    {FunctionParameter("text", LogicalType::VARCHAR), FunctionParameter("instruction", LogicalType::VARCHAR),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::VARCHAR, PromptFunction));
 }
 

@@ -381,14 +381,15 @@ string NormalizeDecision(const string &request_body, const string &response_body
 	return normalized.Dump();
 }
 
-string DecisionCacheKey(const string &body) {
-	return Md5Hex(string("decision\n") + body);
+string DecisionCacheKey(const ResolvedTarget &target, const string &body) {
+	return Md5Hex("decision\n" + target.Scope() + "\n" + body);
 }
 
 //! Several questions about one state become one /api/alpha/decisions call.
 //! OpenRouter accepts many named questions. A rejected fused call is retried
 //! as the original single-question requests.
-unordered_map<string, string> ResolveDecisions(ClientContext &context, const vector<string> &bodies) {
+unordered_map<string, string> ResolveDecisions(ClientContext &context, const vector<string> &bodies,
+                                                 const ResolvedTarget &target) {
 	unordered_map<string, string> resolved;
 	vector<string> missing;
 	for (auto &body : bodies) {
@@ -397,8 +398,8 @@ unordered_map<string, string> ResolveDecisions(ClientContext &context, const vec
 			continue;
 		}
 		string cached;
-		if (CacheGet(context, DecisionCacheKey(body), cached)) {
-			RecordCacheHit(context, "decision", RequestModel(body));
+		if (CacheGet(context, DecisionCacheKey(target, body), cached)) {
+			RecordCacheHit(context, "decision", RequestModel(body), target.provider, target.host);
 			resolved[body] = std::move(cached);
 		} else {
 			missing.push_back(body);
@@ -461,14 +462,14 @@ unordered_map<string, string> ResolveDecisions(ClientContext &context, const vec
 	}
 
 	auto store = [&](const string &body, const string &normalized) {
-		CachePut(context, DecisionCacheKey(body), normalized);
+		CachePut(context, DecisionCacheKey(target, body), normalized);
 		resolved[body] = normalized;
 	};
 	auto individually = [&](const vector<string> &alone) {
 		if (alone.empty()) {
 			return;
 		}
-		auto fetched = FetchPost(context, "decision", alone);
+		auto fetched = FetchPost(context, "decision", alone, target);
 		for (idx_t i = 0; i < alone.size(); i++) {
 			if (!fetched[i].ok) {
 				continue;
@@ -502,7 +503,7 @@ unordered_map<string, string> ResolveDecisions(ClientContext &context, const vec
 		fused.Set("state", group.state);
 		fused.Set("questions", std::move(questions));
 		auto fused_body = fused.Dump();
-		auto fetched = FetchPost(context, "decision", {fused_body});
+		auto fetched = FetchPost(context, "decision", {fused_body}, target);
 		string error;
 		string normalized = fetched[0].ok ? NormalizeDecision(fused_body, fetched[0].body, error) : "";
 		Json parsed;
@@ -730,6 +731,8 @@ struct Cursor {
 	int32_t max_steps = 16;
 	string tree_id;
 	string pending_body;
+	//! Empty uses the decision role's setting. A non-empty value is a model string.
+	string model_request;
 };
 
 string EscapeRoute(const string &route) {
@@ -922,24 +925,23 @@ void Advance(Cursor &cursor, const string &normalized) {
 	cursor.node = std::move(next_node);
 }
 
-void RunTrees(ClientContext &context, vector<Cursor> &cursors) {
-	auto settings = LoadSettings(context);
-	auto provider = ResolveProvider(context, settings);
+void RunTreeGroup(ClientContext &context, vector<Cursor> &cursors, const vector<idx_t> &members,
+                  const ResolvedTarget &target) {
 	for (int wave = 0; wave < 16; wave++) {
 		vector<string> bodies;
 		vector<idx_t> waiting;
-		for (idx_t i = 0; i < cursors.size(); i++) {
-			if (FillRequest(cursors[i], provider.decision_model)) {
-				bodies.push_back(cursors[i].pending_body);
-				waiting.push_back(i);
+		for (auto index : members) {
+			if (FillRequest(cursors[index], target.model_id)) {
+				bodies.push_back(cursors[index].pending_body);
+				waiting.push_back(index);
 			}
 		}
 		if (bodies.empty()) {
 			return;
 		}
-		auto resolved = ResolveDecisions(context, bodies);
-		for (idx_t i = 0; i < waiting.size(); i++) {
-			auto &cursor = cursors[waiting[i]];
+		auto resolved = ResolveDecisions(context, bodies, target);
+		for (auto index : waiting) {
+			auto &cursor = cursors[index];
 			auto found = resolved.find(cursor.pending_body);
 			if (found == resolved.end()) {
 				cursor.status = "unavailable";
@@ -949,6 +951,25 @@ void RunTrees(ClientContext &context, vector<Cursor> &cursors) {
 			}
 			Advance(cursor, found->second);
 		}
+	}
+}
+
+void RunTrees(ClientContext &context, vector<Cursor> &cursors) {
+	vector<char> grouped(cursors.size(), 0);
+	for (idx_t start = 0; start < cursors.size(); start++) {
+		if (!cursors[start].active || grouped[start]) {
+			continue;
+		}
+		auto target = ResolveRole(context, "decision", cursors[start].model_request);
+		vector<idx_t> members;
+		for (idx_t i = start; i < cursors.size(); i++) {
+			if (!cursors[i].active || grouped[i] || cursors[i].model_request != cursors[start].model_request) {
+				continue;
+			}
+			members.push_back(i);
+			grouped[i] = 1;
+		}
+		RunTreeGroup(context, cursors, members, target);
 	}
 	for (auto &cursor : cursors) {
 		if (cursor.active && cursor.status == "running") {
@@ -965,14 +986,56 @@ Value CursorValue(const Cursor &cursor) {
 	                 cursor.missing);
 }
 
+struct DecisionBatch {
+	ResolvedTarget target;
+	vector<idx_t> rows;
+};
+
+void PushDecision(vector<DecisionBatch> &batches, ResolvedTarget target, idx_t row) {
+	for (auto &batch : batches) {
+		if (batch.target.provider == target.provider && batch.target.base_url == target.base_url &&
+		    batch.target.model_id == target.model_id && batch.target.api == target.api) {
+			batch.rows.push_back(row);
+			return;
+		}
+	}
+	DecisionBatch batch;
+	batch.target = std::move(target);
+	batch.rows.push_back(row);
+	batches.push_back(std::move(batch));
+}
+
+string OptionalModel(const DataChunk &args, idx_t column, idx_t row) {
+	if (column >= args.ColumnCount() || args.data[column].GetValue(row).IsNull()) {
+		return "";
+	}
+	return Trim(StringValue::Get(args.data[column].GetValue(row)));
+}
+
+unordered_map<string, string> ResolveBatches(ClientContext &context, const vector<string> &bodies,
+                                             const vector<DecisionBatch> &batches) {
+	unordered_map<string, string> resolved;
+	for (auto &batch : batches) {
+		vector<string> needed;
+		needed.reserve(batch.rows.size());
+		for (auto row : batch.rows) {
+			needed.push_back(bodies[row]);
+		}
+		auto part = ResolveDecisions(context, needed, batch.target);
+		for (auto &entry : part) {
+			resolved[entry.first] = entry.second;
+		}
+	}
+	return resolved;
+}
+
 void TruthFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	auto settings = LoadSettings(context);
-	auto provider = ResolveProvider(context, settings);
 	bool scored = result.GetType().id() == LogicalTypeId::DOUBLE;
 	vector<string> bodies(args.size());
 	vector<char> live(args.size(), 0);
 	vector<double> thresholds(args.size(), 0.5);
+	vector<DecisionBatch> batches;
 	for (idx_t row = 0; row < args.size(); row++) {
 		string raw_state;
 		string predicate;
@@ -987,19 +1050,15 @@ void TruthFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 			}
 		}
 		try {
-			bodies[row] = DecisionBody(EncodeState(raw_state), TruthQuestions(predicate), provider.decision_model);
+			auto target = ResolveRole(context, "decision", OptionalModel(args, 3, row));
+			bodies[row] = DecisionBody(EncodeState(raw_state), TruthQuestions(predicate), target.model_id);
+			PushDecision(batches, std::move(target), row);
 			live[row] = 1;
 		} catch (const InvalidInputException &) {
 			throw;
 		}
 	}
-	vector<string> needed;
-	for (idx_t row = 0; row < args.size(); row++) {
-		if (live[row]) {
-			needed.push_back(bodies[row]);
-		}
-	}
-	auto resolved = needed.empty() ? unordered_map<string, string> {} : ResolveDecisions(context, needed);
+	auto resolved = batches.empty() ? unordered_map<string, string> {} : ResolveBatches(context, bodies, batches);
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!live[row]) {
 			continue;
@@ -1020,10 +1079,10 @@ void TruthFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 
 void ChooseFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	auto provider = ResolveProvider(context, LoadSettings(context));
 	bool categories_are_list = args.data[1].GetType().id() == LogicalTypeId::LIST;
 	vector<string> bodies(args.size());
 	vector<char> live(args.size(), 0);
+	vector<DecisionBatch> batches;
 	for (idx_t row = 0; row < args.size(); row++) {
 		string raw_state;
 		if (!ArgString(args.data[0], row, raw_state) || args.data[1].GetValue(row).IsNull()) {
@@ -1050,19 +1109,15 @@ void ChooseFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 				}
 				questions = ChoiceQuestionsFromObject(ParseJsonOrThrow(text, "categories"));
 			}
-			bodies[row] = DecisionBody(EncodeState(raw_state), std::move(questions), provider.decision_model);
+			auto target = ResolveRole(context, "decision", OptionalModel(args, 2, row));
+			bodies[row] = DecisionBody(EncodeState(raw_state), std::move(questions), target.model_id);
+			PushDecision(batches, std::move(target), row);
 			live[row] = 1;
 		} catch (const InvalidInputException &) {
 			throw;
 		}
 	}
-	vector<string> needed;
-	for (idx_t row = 0; row < args.size(); row++) {
-		if (live[row]) {
-			needed.push_back(bodies[row]);
-		}
-	}
-	auto resolved = needed.empty() ? unordered_map<string, string> {} : ResolveDecisions(context, needed);
+	auto resolved = batches.empty() ? unordered_map<string, string> {} : ResolveBatches(context, bodies, batches);
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!live[row]) {
 			continue;
@@ -1079,9 +1134,9 @@ void ChooseFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 
 void DecideFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	auto provider = ResolveProvider(context, LoadSettings(context));
 	vector<string> bodies(args.size());
 	vector<char> live(args.size(), 0);
+	vector<DecisionBatch> batches;
 	for (idx_t row = 0; row < args.size(); row++) {
 		string raw_state;
 		string questions_text;
@@ -1089,27 +1144,16 @@ void DecideFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 			SetNull(result, row);
 			continue;
 		}
-		string model = provider.decision_model;
-		if (args.ColumnCount() > 2) {
-			string override_model;
-			if (ArgString(args.data[2], row, override_model) && !Trim(override_model).empty()) {
-				model = Trim(override_model);
-			}
-		}
 		try {
-			bodies[row] = DecisionBody(EncodeState(raw_state), ParseJsonOrThrow(questions_text, "questions"), model);
+			auto target = ResolveRole(context, "decision", OptionalModel(args, 2, row));
+			bodies[row] = DecisionBody(EncodeState(raw_state), ParseJsonOrThrow(questions_text, "questions"), target.model_id);
+			PushDecision(batches, std::move(target), row);
 			live[row] = 1;
 		} catch (const InvalidInputException &) {
 			throw;
 		}
 	}
-	vector<string> needed;
-	for (idx_t row = 0; row < args.size(); row++) {
-		if (live[row]) {
-			needed.push_back(bodies[row]);
-		}
-	}
-	auto resolved = needed.empty() ? unordered_map<string, string> {} : ResolveDecisions(context, needed);
+	auto resolved = batches.empty() ? unordered_map<string, string> {} : ResolveBatches(context, bodies, batches);
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!live[row]) {
 			continue;
@@ -1282,6 +1326,7 @@ void DecisionTreeFunction(DataChunk &args, ExpressionState &state, Vector &resul
 		cursors[row].node = CheckedTree(tree_text);
 		cursors[row].tree_id = Md5Hex(cursors[row].node.Dump());
 		cursors[row].max_steps = MaxStepsOf(args, row, 2);
+		cursors[row].model_request = OptionalModel(args, 3, row);
 	}
 	RunTrees(context, cursors);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1305,12 +1350,14 @@ void DecisionTreeBatchFunction(DataChunk &args, ExpressionState &state, Vector &
 		auto tree = CheckedTree(tree_text);
 		auto tree_id = Md5Hex(tree.Dump());
 		int32_t max_steps = MaxStepsOf(args, row, 2);
+		auto model_request = OptionalModel(args, 3, row);
 		vector<Cursor> cursors;
 		for (auto &child : ListValue::GetChildren(states)) {
 			Cursor cursor;
 			cursor.max_steps = max_steps;
 			cursor.tree_id = tree_id;
 			cursor.node = tree;
+			cursor.model_request = model_request;
 			if (!child.IsNull()) {
 				cursor.active = true;
 				cursor.evidence = EncodeState(StringValue::Get(child));
@@ -1355,7 +1402,8 @@ Json SemanticTree(const vector<string> &predicates, const vector<string> &labels
 
 void SemanticCaseFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	bool with_thresholds = args.ColumnCount() == 5;
+	bool with_thresholds = args.ColumnCount() > 3 && args.data[3].GetType().id() == LogicalTypeId::LIST;
+	idx_t model_column = with_thresholds ? 5 : 4;
 	vector<Cursor> cursors(args.size());
 	for (idx_t row = 0; row < args.size(); row++) {
 		string raw_state;
@@ -1393,6 +1441,7 @@ void SemanticCaseFunction(DataChunk &args, ExpressionState &state, Vector &resul
 		cursors[row].evidence = EncodeState(raw_state);
 		cursors[row].node = std::move(tree);
 		cursors[row].tree_id = Md5Hex(cursors[row].node.Dump());
+		cursors[row].model_request = OptionalModel(args, model_column, row);
 	}
 	RunTrees(context, cursors);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1458,6 +1507,7 @@ void RunTreeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 		cursors[row].node = CheckedTree(tree_text);
 		cursors[row].tree_id = Md5Hex(cursors[row].node.Dump());
 		cursors[row].max_steps = MaxStepsOf(args, row, 2);
+		cursors[row].model_request = OptionalModel(args, 3, row);
 	}
 	RunTrees(context, cursors);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1576,6 +1626,7 @@ void LocateFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	vector<string> bodies(args.size());
 	vector<char> live(args.size(), 0);
+	vector<DecisionBatch> batches;
 	for (idx_t row = 0; row < args.size(); row++) {
 		string raw_state;
 		string target;
@@ -1587,28 +1638,17 @@ void LocateFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 		if (target.empty() || target.size() > 2000) {
 			throw InvalidInputException("target must contain 1 to 2000 characters");
 		}
-		string model = DEFAULT_BOX_MODEL;
-		if (args.ColumnCount() > 2) {
-			string override_model;
-			if (ArgString(args.data[2], row, override_model) && !Trim(override_model).empty()) {
-				model = Trim(override_model);
-			}
-		}
+		auto resolved_target = ResolveRole(context, "vision", OptionalModel(args, 2, row));
 		Json question = Json::Object();
 		question.Set("type", Json::String("box"));
 		question.Set("instructions", Json::String(target));
 		Json questions = Json::Object();
 		questions.Set("result", std::move(question));
-		bodies[row] = DecisionBody(EncodeState(raw_state), std::move(questions), model);
+		bodies[row] = DecisionBody(EncodeState(raw_state), std::move(questions), resolved_target.model_id);
+		PushDecision(batches, std::move(resolved_target), row);
 		live[row] = 1;
 	}
-	vector<string> needed;
-	for (idx_t row = 0; row < args.size(); row++) {
-		if (live[row]) {
-			needed.push_back(bodies[row]);
-		}
-	}
-	auto resolved = needed.empty() ? unordered_map<string, string> {} : ResolveDecisions(context, needed);
+	auto resolved = batches.empty() ? unordered_map<string, string> {} : ResolveBatches(context, bodies, batches);
 	auto type = BoxResultType();
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!live[row]) {
@@ -1639,9 +1679,9 @@ void LocateFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 
 void TruthRankFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	auto provider = ResolveProvider(context, LoadSettings(context));
 	vector<string> bodies(args.size());
 	vector<char> live(args.size(), 0);
+	vector<DecisionBatch> batches;
 	for (idx_t row = 0; row < args.size(); row++) {
 		string raw_state;
 		string question;
@@ -1675,29 +1715,18 @@ void TruthRankFunction(DataChunk &args, ExpressionState &state, Vector &result) 
 			}
 			criteria.arr.push_back(Json::String(label));
 		}
-		string model = provider.decision_model;
-		if (args.ColumnCount() > 3) {
-			string override_model;
-			if (ArgString(args.data[3], row, override_model) && !Trim(override_model).empty()) {
-				model = Trim(override_model);
-			}
-		}
+		auto target = ResolveRole(context, "decision", OptionalModel(args, 3, row));
 		Json spec = Json::Object();
 		spec.Set("type", Json::String("score"));
 		spec.Set("instructions", Json::String(question));
 		spec.Set("criteria", std::move(criteria));
 		Json questions = Json::Object();
 		questions.Set("result", std::move(spec));
-		bodies[row] = DecisionBody(EncodeState(raw_state), std::move(questions), model);
+		bodies[row] = DecisionBody(EncodeState(raw_state), std::move(questions), target.model_id);
+		PushDecision(batches, std::move(target), row);
 		live[row] = 1;
 	}
-	vector<string> needed;
-	for (idx_t row = 0; row < args.size(); row++) {
-		if (live[row]) {
-			needed.push_back(bodies[row]);
-		}
-	}
-	auto resolved = needed.empty() ? unordered_map<string, string> {} : ResolveDecisions(context, needed);
+	auto resolved = batches.empty() ? unordered_map<string, string> {} : ResolveBatches(context, bodies, batches);
 	for (idx_t row = 0; row < args.size(); row++) {
 		if (!live[row]) {
 			continue;
@@ -1745,20 +1774,24 @@ void RegisterDecisionFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(VolatileFun(
 	    "truth",
 	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("predicate", LogicalType::VARCHAR),
-	     FunctionParameter("threshold", LogicalType::DOUBLE, Value::DOUBLE(0.5))},
+	     FunctionParameter("threshold", LogicalType::DOUBLE, Value::DOUBLE(0.5)),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::BOOLEAN, TruthFunction));
 	loader.RegisterFunction(VolatileFun(
 	    "truth_score",
-	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("predicate", LogicalType::VARCHAR)},
+	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("predicate", LogicalType::VARCHAR),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::DOUBLE, TruthFunction));
 	ScalarFunctionSet choose("choose");
 	choose.AddFunction(VolatileFun(
 	    "choose",
-	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("categories", varchar_list)},
+	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("categories", varchar_list),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::VARCHAR, ChooseFunction));
 	choose.AddFunction(VolatileFun(
 	    "choose",
-	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("categories", LogicalType::VARCHAR)},
+	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("categories", LogicalType::VARCHAR),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::VARCHAR, ChooseFunction));
 	loader.RegisterFunction(choose);
 	loader.RegisterFunction(VolatileFun(
@@ -1792,25 +1825,29 @@ void RegisterDecisionFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(VolatileFun(
 	    "decision_tree",
 	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("tree", LogicalType::VARCHAR),
-	     FunctionParameter("max_steps", LogicalType::INTEGER, Value::INTEGER(16))},
+	     FunctionParameter("max_steps", LogicalType::INTEGER, Value::INTEGER(16)),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    tree_type, DecisionTreeFunction));
 	loader.RegisterFunction(VolatileFun(
 	    "decision_tree_batch",
 	    {FunctionParameter("states", varchar_list), FunctionParameter("tree", LogicalType::VARCHAR),
-	     FunctionParameter("max_steps", LogicalType::INTEGER, Value::INTEGER(16))},
+	     FunctionParameter("max_steps", LogicalType::INTEGER, Value::INTEGER(16)),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::LIST(tree_type), DecisionTreeBatchFunction));
 	ScalarFunctionSet semantic_case("semantic_case");
 	semantic_case.AddFunction(VolatileFun(
 	    "semantic_case",
 	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("predicates", varchar_list),
 	     FunctionParameter("labels", varchar_list),
-	     FunctionParameter("otherwise_label", LogicalType::VARCHAR, Value("unmatched"))},
+	     FunctionParameter("otherwise_label", LogicalType::VARCHAR, Value("unmatched")),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::VARCHAR, SemanticCaseFunction));
 	semantic_case.AddFunction(VolatileFun(
 	    "semantic_case",
 	    {FunctionParameter("state", LogicalType::VARCHAR), FunctionParameter("predicates", varchar_list),
 	     FunctionParameter("labels", varchar_list), FunctionParameter("thresholds", double_list),
-	     FunctionParameter("otherwise_label", LogicalType::VARCHAR, Value("unmatched"))},
+	     FunctionParameter("otherwise_label", LogicalType::VARCHAR, Value("unmatched")),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    LogicalType::VARCHAR, SemanticCaseFunction));
 	loader.RegisterFunction(semantic_case);
 	loader.RegisterFunction(VolatileFun(
@@ -1822,7 +1859,8 @@ void RegisterDecisionFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(VolatileFun(
 	    "run_tree",
 	    {FunctionParameter("name", LogicalType::VARCHAR), FunctionParameter("state", LogicalType::VARCHAR),
-	     FunctionParameter("max_steps", LogicalType::INTEGER, Value::INTEGER(16))},
+	     FunctionParameter("max_steps", LogicalType::INTEGER, Value::INTEGER(16)),
+	     FunctionParameter("model", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))},
 	    tree_type, RunTreeFunction));
 	ScalarFunctionSet image_part("image_part");
 	image_part.AddFunction(

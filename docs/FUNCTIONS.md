@@ -20,7 +20,7 @@ Examples use `SET rvbbit_transport = 'mock'`, so the outputs below are the mock 
 
 ## Decisions
 
-### `rvbbit.truth(state VARCHAR, predicate VARCHAR, threshold DOUBLE = 0.5) → BOOLEAN`
+### `rvbbit.truth(state VARCHAR, predicate VARCHAR, threshold DOUBLE = 0.5, model VARCHAR = NULL) → BOOLEAN`
 
 True when the state meets the predicate at or above the threshold.
 
@@ -29,7 +29,7 @@ SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to canc
 -- true
 ```
 
-### `rvbbit.truth_score(state VARCHAR, predicate VARCHAR) → DOUBLE`
+### `rvbbit.truth_score(state VARCHAR, predicate VARCHAR, model VARCHAR = NULL) → DOUBLE`
 
 The same judgment as a score in `[0, 1]`.
 
@@ -38,7 +38,7 @@ SELECT rvbbit.truth_score('please cancel the appointment', 'the customer wants t
 -- 0.91
 ```
 
-### `rvbbit.choose(state VARCHAR, categories VARCHAR or VARCHAR[]) → VARCHAR`
+### `rvbbit.choose(state VARCHAR, categories VARCHAR or VARCHAR[], model VARCHAR = NULL) → VARCHAR`
 
 One label from the allowed list.
 
@@ -63,9 +63,9 @@ Builds the JSON question `truth` sends.
 
 Builds the JSON question `choose` sends.
 
-### `rvbbit.semantic_case(state VARCHAR, predicates VARCHAR[], labels VARCHAR[], otherwise_label VARCHAR = 'unmatched') → VARCHAR`
+### `rvbbit.semantic_case(state VARCHAR, predicates VARCHAR[], labels VARCHAR[], otherwise_label VARCHAR = 'unmatched', model VARCHAR = NULL) → VARCHAR`
 
-### `rvbbit.semantic_case(state VARCHAR, predicates VARCHAR[], labels VARCHAR[], thresholds DOUBLE[], otherwise_label VARCHAR = 'unmatched') → VARCHAR`
+### `rvbbit.semantic_case(state VARCHAR, predicates VARCHAR[], labels VARCHAR[], thresholds DOUBLE[], otherwise_label VARCHAR = 'unmatched', model VARCHAR = NULL) → VARCHAR`
 
 First matching predicate wins. The five-argument form uses a threshold per predicate.
 
@@ -78,7 +78,7 @@ SELECT rvbbit.semantic_case(
 -- retention
 ```
 
-### `rvbbit.prompt(text VARCHAR, instruction VARCHAR) → VARCHAR`
+### `rvbbit.prompt(text VARCHAR, instruction VARCHAR, model VARCHAR = NULL) → VARCHAR`
 
 One chat completion. The instruction is the task. The text is the evidence.
 
@@ -104,7 +104,7 @@ A yes/no node. `yes` and `no` are node JSON from `leaf`, `branch`, or `choice_br
 
 A multi-way node. `choices` and `routes` are JSON arrays of the same length.
 
-### `rvbbit.decision_tree(state VARCHAR, tree VARCHAR, max_steps INTEGER = 16) → tree struct`
+### `rvbbit.decision_tree(state VARCHAR, tree VARCHAR, max_steps INTEGER = 16, model VARCHAR = NULL) → tree struct`
 
 Walks a tree. The nested `no` branch on a thank-you note returns `routine`.
 
@@ -119,7 +119,7 @@ SELECT (rvbbit.decision_tree(
 -- routine
 ```
 
-### `rvbbit.decision_tree_batch(states VARCHAR[], tree VARCHAR, max_steps INTEGER = 16) → tree struct[]`
+### `rvbbit.decision_tree_batch(states VARCHAR[], tree VARCHAR, max_steps INTEGER = 16, model VARCHAR = NULL) → tree struct[]`
 
 The same walk for many states. One shared question is one HTTP call.
 
@@ -131,7 +131,7 @@ Stores a named tree in memory and, when `rvbbit_cache_path` is set, in that file
 
 Returns the stored tree JSON.
 
-### `rvbbit.run_tree(name VARCHAR, state VARCHAR, max_steps INTEGER = 16) → tree struct`
+### `rvbbit.run_tree(name VARCHAR, state VARCHAR, max_steps INTEGER = 16, model VARCHAR = NULL) → tree struct`
 
 Walks a tree saved with `save_tree`.
 
@@ -220,7 +220,7 @@ FROM (VALUES ('please cancel the billing problem')) t(body);
 
 ## Embeddings and NEAREST
 
-### `rvbbit.embed(text VARCHAR, mode VARCHAR = '') → FLOAT[]`
+### `rvbbit.embed(text VARCHAR, mode VARCHAR = '', model VARCHAR = NULL) → FLOAT[]`
 
 The list length is `rvbbit_embed_dim` when that is at least 2, otherwise the secret or 1024. `mode` is `query` or `document` for nomic, e5, and bge prefixes. Empty sends the raw text.
 
@@ -309,9 +309,9 @@ SELECT rvbbit.truth_rank(
 
 ## Ledger
 
-### `rvbbit.ledger() → TABLE(seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR, prompt_tokens BIGINT, completion_tokens BIGINT, cost DECIMAL(18,9), cache_hit BOOLEAN, latency_ms BIGINT, status INTEGER, recorded_at TIMESTAMPTZ)`
+### `rvbbit.ledger() → TABLE(seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR, prompt_tokens BIGINT, completion_tokens BIGINT, cost DECIMAL(18,9), cache_hit BOOLEAN, latency_ms BIGINT, status INTEGER, recorded_at TIMESTAMPTZ, provider VARCHAR, base_host VARCHAR)`
 
-One row per OpenRouter call and per cache hit. `recorded_at` is UTC and renders in the session time zone. Cache hits cost 0. The API key is never stored.
+One row per call and per cache hit. `provider` is `openrouter`, a `rvbbit_provider` name, or `raw`. `base_host` is the host and port only. `recorded_at` is UTC and renders in the session time zone. Cache hits cost 0. A non-OpenRouter call costs 0 unless the response reports `usage.cost`. The API key is never stored.
 
 ### `rvbbit.spend() → TABLE(requests BIGINT, http_requests BIGINT, cache_hits BIGINT, prompt_tokens BIGINT, completion_tokens BIGINT, cost DECIMAL(18,9))`
 
@@ -384,6 +384,38 @@ Off until `SET active_grammar_extensions = ['rvbbit']`. The full forms, and the 
 | `CREATE DECISION TREE name AS ... YES ... NO ...` | `rvbbit.save_tree` of a `branch` / `leaf` tree |
 
 `SEMANTIC CASE` builds the same kind of tree you can write with `branch` and `leaf`. `semantic_case` is the function form of a first-match list. `ABOVE` is not valid on `SUPPORTS`, `CONTRADICTS`, or `IMPLIES`.
+
+`model :=` on `truth`, `truth_score`, `choose`, `decide`, `semantic_case`, `prompt`, `decision_tree`, `decision_tree_batch`, `run_tree`, `embed`, `locate`, and `truth_rank` overrides that call. Catalog operators, aggregates, `similarity`, and `knn_text` / `topics` / `dedupe_groups` / `diff` / `nearest_label` follow the session model. A per-call `model :=` on those is planned.
+
+## Providers
+
+OpenRouter stays the default. A model string is one of three forms. The same rules apply to `rvbbit_decision_model`, `rvbbit_chat_model`, `rvbbit_embed_model`, `rvbbit_vision_model`, and `model :=`.
+
+1. **Raw address.** `http://` or `https://`, then an optional `userinfo@`, then `host` or `[ipv6]`, an optional `:port`, then `/model-id`. The model id is the path with the leading slash removed, so `http://192.168.1.50:8000/org/model` sends model `org/model`. A query string or fragment is an error. Userinfo is the API key; `user:password` uses the password. The key is sent as `Authorization: Bearer` and is never written to `ledger`, `http_log`, or the JSON body. Chat and embeddings use `/v1/chat/completions` and `/v1/embeddings`. Decisions use `POST {origin}/api/alpha/decisions`.
+2. **Named provider.** `name:model-id`, where `name` matches `[A-Za-z_][A-Za-z0-9_]*` and no `/` appears before the colon. `gpu:org/model` is provider `gpu` and model `org/model`. `typesafe/jev-1.13` and `typesafe/jev:1.13` stay OpenRouter ids because the slash comes first.
+3. **Bare id.** Anything else, including `openai/gpt-6-luna`, stays on OpenRouter.
+
+```sql
+CREATE SECRET gpu (
+    TYPE rvbbit_provider,
+    BASE_URL 'http://3090:8000',
+    API 'openai',
+    KEY 'optional',
+    MAX_CONCURRENCY 2
+);
+SET rvbbit_embed_model = 'gpu:bge-m3';
+SET rvbbit_chat_model = 'gpu:llama';
+-- a vLLM or llama.cpp server on that origin
+SELECT rvbbit.embed('cancel the order', model := 'gpu:bge-m3');
+```
+
+`BASE_URL` is the origin only. `API` is `openai` (the default) or `openrouter`. `KEY` is optional. `MAX_CONCURRENCY` falls back to `rvbbit_max_concurrency`, and each provider has its own cap. `API 'openai'` speaks `/v1/chat/completions` and `/v1/embeddings` and has no decisions endpoint unless `DECISIONS true`, which adds `POST {origin}/api/alpha/decisions`. Pointing a decision or vision call at a provider without that endpoint is an error. A later fallback may answer those decisions through chat with structured output. That hook returns false today.
+
+`API 'openrouter'` uses `/api/v1/chat/completions`, `/api/v1/embeddings`, and `/api/alpha/decisions`. OpenAI-flavored chat omits the OpenRouter `reasoning` field. The cache key includes the provider and the base URL, so two servers that share a model id do not share answers.
+
+```sql
+SET rvbbit_decision_model = 'http://192.168.1.50:8000/jev-local';
+```
 
 ## Settings and the secret
 

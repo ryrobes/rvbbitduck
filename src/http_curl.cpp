@@ -86,6 +86,15 @@ struct Slot {
 	std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 	int attempt = 1;
 	idx_t index = 0;
+	bool ticket = false;
+	string gate;
+
+	~Slot() {
+		if (ticket) {
+			ReleaseProviderGate(gate);
+			ticket = false;
+		}
+	}
 };
 
 size_t WriteBody(char *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -135,6 +144,10 @@ bool RetryableStatus(int status) {
 }
 
 void DestroySlot(CURLM *multi, Slot &slot) {
+	if (slot.ticket) {
+		ReleaseProviderGate(slot.gate);
+		slot.ticket = false;
+	}
 	if (slot.easy) {
 		curl_multi_remove_handle(multi, slot.easy);
 		curl_easy_cleanup(slot.easy);
@@ -244,8 +257,15 @@ vector<FetchResult> LivePostMany(ClientContext &context, const string &kind, con
 			if (!slot->easy) {
 				throw InvalidInputException("rvbbit could not start an HTTP transfer");
 			}
+			if (!options.gate.empty()) {
+				AcquireProviderGate(context, options.gate, concurrency);
+				slot->ticket = true;
+				slot->gate = options.gate;
+			}
 			slot->headers = curl_slist_append(slot->headers, "Content-Type: application/json");
-			slot->headers = curl_slist_append(slot->headers, ("Authorization: Bearer " + api_key).c_str());
+			if (!api_key.empty()) {
+				slot->headers = curl_slist_append(slot->headers, ("Authorization: Bearer " + api_key).c_str());
+			}
 			slot->headers = curl_slist_append(slot->headers, "HTTP-Referer: https://github.com/ryrobes/rvbbitduck");
 			slot->headers = curl_slist_append(slot->headers, "X-Title: rvbbitduck");
 			curl_easy_setopt(slot->easy, CURLOPT_URL, slot->url.c_str());
@@ -314,7 +334,7 @@ vector<FetchResult> LivePostMany(ClientContext &context, const string &kind, con
 				                   std::chrono::steady_clock::now() - slot->started)
 				                   .count();
 				RecordExchange(context, kind, slot->url, result.status, slot->request_body, slot->response,
-				               static_cast<int64_t>(elapsed));
+				               static_cast<int64_t>(elapsed), options.provider, options.host, api_key);
 				inflight--;
 				bool again = !result.ok && RetryableStatus(result.status) && slot->attempt < max_attempts;
 				if (again) {

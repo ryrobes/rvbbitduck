@@ -126,4 +126,60 @@ echo "$EMPTY" | grep -q "content was empty" || {
   exit 1
 }
 
+echo "named provider speaks OpenAI chat, OpenAI embeddings, and decisions"
+NAMED="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_transport='live';
+SET rvbbit_ignore_env=true;
+SET rvbbit_retry_base_ms=1;
+SET rvbbit_embed_dim=8;
+CREATE SECRET local_gpu (
+    TYPE rvbbit_provider,
+    BASE_URL 'http://127.0.0.1:${HTTP_PORT}',
+    API 'openai',
+    KEY 'sk-local-provider',
+    DECISIONS true,
+    MAX_CONCURRENCY 2
+);
+SET rvbbit_decision_model='local_gpu:jev-local';
+SET rvbbit_chat_model='local_gpu:llama';
+SET rvbbit_embed_model='local_gpu:bge-m3';
+SELECT rvbbit.http_log_reset();
+SELECT rvbbit.ledger_reset();
+SELECT rvbbit.truth('Please cancel my appointment', 'The customer explicitly asks to cancel') AS wants_cancel;
+SELECT rvbbit.sentiment('thanks for the help') AS tone;
+SELECT len(rvbbit.embed('please cancel')) AS embed_len;
+SELECT kind || '|' || provider || '|' || base_host || '|' || model || '|' || endpoint
+FROM rvbbit.ledger()
+WHERE NOT cache_hit
+ORDER BY kind;
+SELECT CASE
+    WHEN count(*) = 0 THEN 'key-hidden'
+    ELSE 'key-leaked'
+END
+FROM rvbbit.http_log()
+WHERE position('sk-local-provider' IN url) > 0 OR position('sk-local-provider' IN body) > 0;
+")"
+echo "$NAMED"
+python3 - "$NAMED" "$HTTP_PORT" <<'PY'
+import sys
+text, port = sys.argv[1], sys.argv[2]
+host = f"127.0.0.1:{port}"
+need = [
+    "true",
+    "positive",
+    "8",
+    f"chat|local_gpu|{host}|llama|http://{host}/v1/chat/completions",
+    f"decision|local_gpu|{host}|jev-local|http://{host}/api/alpha/decisions",
+    f"embed|local_gpu|{host}|bge-m3|http://{host}/v1/embeddings",
+    "key-hidden",
+]
+for token in need:
+    if token not in text:
+        raise SystemExit(f"missing {token!r}\n{text}")
+if "sk-local-provider" in text:
+    raise SystemExit("provider key leaked into the smoke output\n" + text)
+print("named provider ok")
+PY
+
 echo "transport smoke passed"

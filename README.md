@@ -182,15 +182,16 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 | Setting | Default | Role |
 |---|---|---|
 | `rvbbit_transport` | `live` | `mock` answers locally. Tests use this. |
-| `rvbbit_max_concurrency` | `8` | Process-wide in-flight HTTP cap. |
+| `rvbbit_max_concurrency` | `8` | In-flight HTTP cap for OpenRouter, and the fallback when a provider secret omits `MAX_CONCURRENCY`. Each provider has its own cap. |
 | `rvbbit_max_retries` | `3` | Extra attempts after 429 or 5xx. |
 | `rvbbit_retry_base_ms` | `200` | First backoff. Later attempts double it, capped at 2s. |
 | `rvbbit_cache_size` | `10000` | LRU entries. |
 | `rvbbit_cache_path` | empty | DuckDB file for `judgments` and `trees`. |
-| `rvbbit_base_url` | empty | Overrides the secret origin. |
-| `rvbbit_decision_model` | empty | Overrides the Jev model. |
-| `rvbbit_chat_model` | empty | Overrides the chat model. |
-| `rvbbit_embed_model` | empty | Overrides the embeddings model. Empty uses the secret or `mongodb/voyage-4`. `voyageai/voyage-4` is rewritten to that id. |
+| `rvbbit_base_url` | empty | Overrides the OpenRouter origin. Named providers and raw addresses keep their own origin. |
+| `rvbbit_decision_model` | empty | Jev model. A bare id stays on OpenRouter. `name:model` uses a provider secret. `http://host:port/model` is a raw address. |
+| `rvbbit_chat_model` | empty | Chat model. Same three forms as `rvbbit_decision_model`. |
+| `rvbbit_embed_model` | empty | Embeddings model. Same three forms. Empty uses the secret or `mongodb/voyage-4`. `voyageai/voyage-4` is rewritten only on OpenRouter. |
+| `rvbbit_vision_model` | empty | `locate`'s model. Empty keeps `typesafe/jev-1.14` on OpenRouter. Same three forms. |
 | `rvbbit_embed_dim` | `0` | `0` uses the secret or 1024. Any other value is the list length `embed` returns and the `dimensions` field sent to OpenRouter. |
 | `rvbbit_reasoning` | `disabled` | `disabled` sends `{"enabled": false}`. `none`, `minimal`, `low`, `medium`, and `high` send `{"effort": ...}`. `enabled` turns reasoning on. |
 | `rvbbit_timeout_sec` | `60` | Timeout for one POST. Connect timeout is 10 seconds. |
@@ -198,6 +199,29 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 | `rvbbit_ignore_env` | `false` | Ignore `OPENROUTER_API_KEY`. |
 
 `rvbbit.cache_stats()`, `rvbbit.cache_purge()`, `rvbbit.cache_clear_memory()`, and `rvbbit.http_log()` inspect the engine. `mock_reset`, `mock_fail_next`, and `mock_noul` exist so tests can force a score or a 429 without a socket.
+
+## Local and alternate providers
+
+OpenRouter remains the default. Every POST goes through one resolver. A bare id such as `typesafe/jev-1.13` stays on OpenRouter. A slash before any colon is an OpenRouter id, so `typesafe/jev:1.13` is not a provider. `name:model` is a provider, and the name cannot contain `/`.
+
+A raw address is `http://` or `https://`, an optional `userinfo@` key, `host[:port]`, and a `/model-id` path. `http://192.168.1.50:8000/jev-local` posts decisions to `http://192.168.1.50:8000/api/alpha/decisions` with model `jev-local`. Chat and embeddings on a raw host use `/v1/chat/completions` and `/v1/embeddings`. The key, if present, is never logged.
+
+```sql
+CREATE SECRET gpu (
+    TYPE rvbbit_provider,
+    BASE_URL 'http://3090:8000',
+    API 'openai',
+    KEY 'optional',
+    MAX_CONCURRENCY 2
+);
+SET rvbbit_chat_model = 'gpu:llama';
+SET rvbbit_embed_model = 'gpu:bge-m3';
+SELECT rvbbit.embed('cancel the order');
+```
+
+That is the shape for a vLLM or llama.cpp server. `API 'openai'` has no decisions endpoint unless you add `DECISIONS true`, which also posts `POST {origin}/api/alpha/decisions`. Without it, a decision or `locate` call names the provider and says a chat structured-output fallback is not implemented yet. `API 'openrouter'` uses the OpenRouter paths on that origin. `ledger()` adds `provider` and `base_host`. Calls elsewhere cost 0 unless the response reports `usage.cost`. The cache key includes the provider and the base URL.
+
+`model :=` is accepted on `truth`, `truth_score`, `choose`, `decide`, `semantic_case`, `prompt`, the tree runners, `embed`, `locate`, and `truth_rank`. Catalog operators, aggregates, and the embedding table functions follow the session setting. A per-call argument on those is planned. The parse rules and secret options are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 
 ## Next
 

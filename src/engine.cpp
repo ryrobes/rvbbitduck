@@ -18,6 +18,7 @@
 #include <iterator>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace duckdb {
 namespace rvbbit {
@@ -109,6 +110,9 @@ public:
 	std::condition_variable cv;
 	int in_flight = 0;
 	int limit = 8;
+	std::mutex gate_mu;
+	std::condition_variable gate_cv;
+	std::unordered_map<string, int> gates;
 
 	int64_t hits = 0;
 	int64_t misses = 0;
@@ -357,9 +361,11 @@ void EnsureCache(Engine &engine, const string &path) {
 	    "CREATE TABLE IF NOT EXISTS trees(name VARCHAR PRIMARY KEY, tree_json VARCHAR NOT NULL);"
 	    "CREATE TABLE IF NOT EXISTS ledger(seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR, "
 	    "prompt_tokens BIGINT, completion_tokens BIGINT, cost DOUBLE, cache_hit BOOLEAN, latency_ms BIGINT, "
-	    "status INTEGER, recorded_at TIMESTAMPTZ, cost_nano BIGINT);"
+	    "status INTEGER, recorded_at TIMESTAMPTZ, cost_nano BIGINT, provider VARCHAR, base_host VARCHAR);"
 	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ;"
-	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS cost_nano BIGINT;");
+	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS cost_nano BIGINT;"
+	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS provider VARCHAR;"
+	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS base_host VARCHAR;");
 	if (created->HasError()) {
 		throw InvalidInputException("rvbbit persistent cache: " + created->GetError());
 	}
@@ -381,6 +387,11 @@ void MigrateLedger(Connection &con) {
 	    "UPDATE ledger SET cost_nano = CAST(round(cost * 1000000000) AS BIGINT) WHERE cost_nano IS NULL");
 	if (backfill->HasError()) {
 		throw InvalidInputException("rvbbit ledger: " + backfill->GetError());
+	}
+	auto columns = con.Query("ALTER TABLE ledger ADD COLUMN IF NOT EXISTS provider VARCHAR;"
+	                         "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS base_host VARCHAR;");
+	if (columns->HasError()) {
+		throw InvalidInputException("rvbbit ledger: " + columns->GetError());
 	}
 }
 
@@ -404,8 +415,9 @@ void SyncCache(Engine &engine, const string &path) {
 }
 
 void LoadLedger(Engine &engine) {
-	auto loaded = engine.cache_con->Query("SELECT seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, "
-	                                      "cache_hit, latency_ms, status, recorded_at, cost_nano FROM ledger ORDER BY seq");
+	auto loaded = engine.cache_con->Query(
+	    "SELECT seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, "
+	    "cache_hit, latency_ms, status, recorded_at, cost_nano, provider, base_host FROM ledger ORDER BY seq");
 	if (loaded->HasError()) {
 		throw InvalidInputException("rvbbit ledger: " + loaded->GetError());
 	}
@@ -431,6 +443,14 @@ void LoadLedger(Engine &engine) {
 				stored.cost_nano = nano.GetValue<int64_t>();
 			} else if (!cost.IsNull()) {
 				stored.cost_nano = NanoCost(cost.GetValue<double>());
+			}
+			auto provider = chunk->GetValue(12, i);
+			if (!provider.IsNull()) {
+				stored.provider = StringValue::Get(provider);
+			}
+			auto host = chunk->GetValue(13, i);
+			if (!host.IsNull()) {
+				stored.base_host = StringValue::Get(host);
 			}
 			engine.ledger.push_back(std::move(stored));
 			engine.ledger_seq = std::max(engine.ledger_seq, engine.ledger.back().seq);
@@ -458,7 +478,10 @@ void Engine::RememberLedger(ClientContext &context, LedgerRow row) {
 	if (path.empty()) {
 		return;
 	}
-	auto prepared = cache_con->Prepare("INSERT INTO ledger VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+	auto prepared = cache_con->Prepare(
+	    "INSERT INTO ledger(seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, cache_hit, "
+	    "latency_ms, status, recorded_at, cost_nano, provider, base_host) "
+	    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 	if (prepared->HasError()) {
 		throw InvalidInputException("rvbbit ledger: " + prepared->GetError());
 	}
@@ -473,7 +496,9 @@ void Engine::RememberLedger(ClientContext &context, LedgerRow row) {
 	                      Value::BIGINT(row.latency_ms),
 	                      Value::INTEGER(row.status),
 	                      Value::TIMESTAMPTZ(timestamp_tz_t(row.recorded_at)),
-	                      Value::BIGINT(row.cost_nano)};
+	                      Value::BIGINT(row.cost_nano),
+	                      Value(row.provider),
+	                      Value(row.base_host)};
 	auto inserted = prepared->Execute(values);
 	if (inserted->HasError()) {
 		throw InvalidInputException("rvbbit ledger: " + inserted->GetError());
@@ -1137,12 +1162,26 @@ FetchResult MockPost(Engine &engine, const string &kind, const string &body) {
 	return result;
 }
 
-FetchResult PostOne(ClientContext &context, const RuntimeSettings &settings, const ProviderConfig &provider,
+FetchResult PostOne(ClientContext &context, const RuntimeSettings &settings, const ResolvedTarget &target,
                     const string &kind, const string &body) {
 	auto &engine = Engine::Get();
-	string url = Endpoint(provider, kind);
+	string url = TargetEndpoint(target, kind);
 	if (settings.transport != "mock") {
 		throw InternalException("live HTTP is posted by LivePostMany");
+	}
+	struct Ticket {
+		string gate;
+		bool held = false;
+		~Ticket() {
+			if (held) {
+				ReleaseProviderGate(gate);
+			}
+		}
+	} ticket;
+	if (!target.GateKey().empty()) {
+		AcquireProviderGate(context, target.GateKey(), target.max_concurrency);
+		ticket.gate = target.GateKey();
+		ticket.held = true;
 	}
 	FetchResult last;
 	int attempts = std::max(0, settings.max_retries) + 1;
@@ -1153,7 +1192,8 @@ FetchResult PostOne(ClientContext &context, const RuntimeSettings &settings, con
 		auto started = std::chrono::steady_clock::now();
 		FetchResult result = MockPost(engine, kind, body);
 		auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
-		RecordExchange(context, kind, url, result.status, body, result.body, static_cast<int64_t>(elapsed));
+		RecordExchange(context, kind, url, result.status, body, result.body, static_cast<int64_t>(elapsed),
+		               target.provider, target.host, target.api_key);
 		last = result;
 		if (result.ok || !Retryable(result) || attempt == attempts) {
 			return result;
@@ -1180,6 +1220,7 @@ RuntimeSettings LoadSettings(ClientContext &context) {
 	settings.decision_model = SettingString(context, "rvbbit_decision_model", "");
 	settings.chat_model = SettingString(context, "rvbbit_chat_model", "");
 	settings.embed_model = SettingString(context, "rvbbit_embed_model", "");
+	settings.vision_model = SettingString(context, "rvbbit_vision_model", "");
 	settings.embed_dim = SettingInt(context, "rvbbit_embed_dim", 0);
 	settings.cache_size = SettingInt(context, "rvbbit_cache_size", 10000);
 	settings.max_retries = SettingInt(context, "rvbbit_max_retries", 3);
@@ -1288,10 +1329,15 @@ ProviderConfig ResolveProvider(ClientContext &context, const RuntimeSettings &se
 }
 
 vector<FetchResult> FetchPost(ClientContext &context, const string &kind, vector<string> bodies) {
+	string role = kind == "chat" ? "chat" : kind == "embed" ? "embed" : "decision";
+	return FetchPost(context, kind, std::move(bodies), ResolveRole(context, role, ""));
+}
+
+vector<FetchResult> FetchPost(ClientContext &context, const string &kind, vector<string> bodies,
+                              const ResolvedTarget &target) {
 	auto settings = LoadSettings(context);
-	auto provider = ResolveProvider(context, settings);
 	auto &engine = Engine::Get();
-	engine.SetLimit(settings.max_concurrency);
+	engine.SetLimit(target.max_concurrency);
 	{
 		std::lock_guard<std::mutex> lock(engine.mu);
 		engine.cache_capacity = settings.cache_size;
@@ -1309,18 +1355,27 @@ vector<FetchResult> FetchPost(ClientContext &context, const string &kind, vector
 			engine.max_post_batch = static_cast<int64_t>(unique.size());
 		}
 	}
-	if (!unique.empty() && settings.transport == "live" && provider.api_key.empty()) {
+	if (!unique.empty() && (kind == "decision") && !target.decisions) {
+		FetchResult via_chat;
+		if (!TryDecisionViaChat(context, target, unique[0], via_chat)) {
+			throw InvalidInputException(MissingDecisionsMessage(target));
+		}
+	}
+	if (!unique.empty() && settings.transport == "live" && target.api_key.empty() && target.provider == "openrouter") {
 		throw InvalidInputException(
 		    "OpenRouter API key is not configured. CREATE SECRET (TYPE openrouter, KEY '...') or set OPENROUTER_API_KEY.");
 	}
 	if (!unique.empty() && settings.transport != "mock") {
 		LivePostOptions options;
-		options.concurrency = settings.max_concurrency;
+		options.concurrency = target.max_concurrency;
 		options.timeout_sec = settings.timeout_sec;
 		options.max_retries = settings.max_retries;
 		options.retry_base_ms = settings.retry_base_ms;
 		options.tls_verify = settings.tls_verify;
-		unique_results = LivePostMany(context, kind, Endpoint(provider, kind), unique, provider.api_key, options);
+		options.provider = target.provider;
+		options.host = target.host;
+		options.gate = target.GateKey();
+		unique_results = LivePostMany(context, kind, TargetEndpoint(target, kind), unique, target.api_key, options);
 		for (auto &result : unique_results) {
 			RejectClientError(result);
 		}
@@ -1336,7 +1391,7 @@ vector<FetchResult> FetchPost(ClientContext &context, const string &kind, vector
 	std::mutex error_mu;
 	string error;
 	bool interrupted = false;
-	int workers = std::min(settings.max_concurrency, static_cast<int32_t>(unique.size()));
+	int workers = std::min(target.max_concurrency, static_cast<int32_t>(unique.size()));
 	if (workers < 1) {
 		workers = 1;
 	}
@@ -1354,7 +1409,7 @@ vector<FetchResult> FetchPost(ClientContext &context, const string &kind, vector
 					return;
 				}
 				try {
-					unique_results[job] = PostOne(context, settings, provider, kind, unique[job]);
+					unique_results[job] = PostOne(context, settings, target, kind, unique[job]);
 				} catch (const InterruptException &) {
 					std::lock_guard<std::mutex> lock(error_mu);
 					interrupted = true;
@@ -1640,13 +1695,37 @@ int64_t NowMicros() {
 	    .count();
 }
 
+string ScrubSecret(string text, const string &api_key) {
+	auto scheme = text.find("://");
+	if (scheme != string::npos) {
+		auto auth = scheme + 3;
+		auto at = text.find('@', auth);
+		auto slash = text.find('/', auth);
+		if (at != string::npos && (slash == string::npos || at < slash)) {
+			text.erase(auth, at + 1 - auth);
+		}
+	}
+	if (api_key.size() >= 4) {
+		for (size_t at = 0; (at = text.find(api_key, at)) != string::npos;) {
+			text.replace(at, api_key.size(), "[redacted]");
+			at += string("[redacted]").size();
+		}
+	}
+	return RedactSecrets(text);
+}
+
 void RecordExchange(ClientContext &context, const string &kind, const string &url, int status,
-                    const string &request_body, const string &response_body, int64_t latency_ms) {
-	Engine::Get().NoteHttp(kind, url, status, request_body);
+                    const string &request_body, const string &response_body, int64_t latency_ms,
+                    const string &provider, const string &host, const string &api_key) {
+	auto public_url = ScrubSecret(url, api_key);
+	auto public_body = ScrubSecret(request_body, api_key);
+	Engine::Get().NoteHttp(kind, public_url, status, public_body);
 	LedgerRow row;
 	row.kind = kind;
-	row.model = ModelOf(request_body);
-	row.endpoint = url;
+	row.model = ScrubSecret(ModelOf(request_body), api_key);
+	row.endpoint = std::move(public_url);
+	row.provider = provider;
+	row.base_host = host;
 	row.latency_ms = latency_ms < 0 ? 0 : latency_ms;
 	row.status = status;
 	row.cache_hit = false;
@@ -1655,16 +1734,51 @@ void RecordExchange(ClientContext &context, const string &kind, const string &ur
 	Engine::Get().RememberLedger(context, std::move(row));
 }
 
-void RecordCacheHit(ClientContext &context, const string &kind, const string &model) {
+void RecordCacheHit(ClientContext &context, const string &kind, const string &model, const string &provider,
+                    const string &host) {
 	LedgerRow row;
 	row.kind = kind;
 	row.model = model;
 	row.endpoint = "cache";
+	row.provider = provider;
+	row.base_host = host;
 	row.cache_hit = true;
 	row.status = 200;
 	row.cost_nano = 0;
 	row.recorded_at = NowMicros();
 	Engine::Get().RememberLedger(context, std::move(row));
+}
+
+void AcquireProviderGate(ClientContext &context, const string &gate, int32_t limit) {
+	if (gate.empty()) {
+		return;
+	}
+	if (limit < 1) {
+		limit = 1;
+	}
+	auto &engine = Engine::Get();
+	std::unique_lock<std::mutex> lock(engine.gate_mu);
+	auto &in_flight = engine.gates[gate];
+	while (in_flight >= limit) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		engine.gate_cv.wait_for(lock, std::chrono::milliseconds(50));
+	}
+	in_flight++;
+}
+
+void ReleaseProviderGate(const string &gate) {
+	if (gate.empty()) {
+		return;
+	}
+	auto &engine = Engine::Get();
+	std::lock_guard<std::mutex> lock(engine.gate_mu);
+	auto found = engine.gates.find(gate);
+	if (found != engine.gates.end() && found->second > 0) {
+		found->second--;
+	}
+	engine.gate_cv.notify_all();
 }
 
 string RequestModel(const string &body) {

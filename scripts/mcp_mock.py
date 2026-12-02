@@ -89,6 +89,26 @@ TOOLS = [
         "annotations": {"readOnlyHint": True},
     },
     {
+        "name": "edit_file",
+        "description": "Object and array-of-object arguments",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"old": {"type": "string"}, "new": {"type": "string"}},
+                    },
+                },
+                "meta": {"type": "object", "properties": {"note": {"type": "string"}}},
+            },
+            "required": ["path"],
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
         "name": "plain_write",
         "description": "Unmarked tool forced to a mutation",
         "inputSchema": {"type": "object"},
@@ -163,6 +183,19 @@ def handle(request, session_header):
             if key:
                 text += "|" + key
             return result(rpc_id, {"content": [{"type": "text", "text": text}], "isError": False})
+        if name == "edit_file":
+            return result(
+                rpc_id,
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "edit:" + json.dumps(arguments, separators=(",", ":"), sort_keys=True),
+                        }
+                    ],
+                    "isError": False,
+                },
+            )
         if name == "typed":
             return result(
                 rpc_id,

@@ -211,7 +211,8 @@ void McpSaveAttachment(ClientContext &context, const string &name, const string 
 void McpDropAttachment(ClientContext &context, const string &name);
 vector<std::pair<string, string>> McpLoadAttachments(ClientContext &context);
 //! Grammar check. On failure, error is a parser-facing sentence and the function returns false.
-bool McpResolveTool(const string &server, const string &tool, string &error);
+//! On success, resolved is the attached server name. server may be that name or mcp_<name>.
+bool McpResolveTool(const string &server, const string &tool, string &resolved, string &error);
 bool LoadTree(ClientContext &context, const string &name, string &tree_json_out);
 bool DropTree(ClientContext &context, const string &name);
 

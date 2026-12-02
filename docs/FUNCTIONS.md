@@ -507,26 +507,29 @@ SET lock_configuration = true;
 
 ### `rvbbit.mcp_wrap(server VARCHAR, tool_glob VARCHAR = NULL, schema VARCHAR = NULL) → TABLE(schema VARCHAR, name VARCHAR, kind VARCHAR, tool VARCHAR, mode VARCHAR, arguments VARCHAR)`
 
-Creates one scalar macro per tool, and a table macro as well when the tool is a read at wrap time. `tool_glob` empty means every tool. `schema` defaults to `mcp_<server>`, with other characters turned into `_`. Calling it again replaces macros of the same name.
+Creates one scalar macro and one table macro per tool. `tool_glob` empty means every tool. `schema` defaults to `mcp_<server>`, with other characters turned into `_`. Pass `schema := 'gh'` when the attached server is `gh` to put the macros under that same name. Calling it again replaces macros of the same name.
 
-Required JSON-schema properties are positional parameters. The rest are named parameters defaulting to NULL, and a NULL is left out of the argument object. JSON `string` is `VARCHAR`, `integer` is `BIGINT`, `number` is `DOUBLE`, `boolean` is `BOOLEAN`, and an array of those is a list. An object with properties is a `STRUCT`. Anything else is `VARCHAR`.
+Required JSON-schema properties are positional parameters. The rest are named parameters defaulting to NULL, and a NULL is left out of the argument object. JSON `string` is `VARCHAR`, `integer` is `BIGINT`, `number` is `DOUBLE`, `boolean` is `BOOLEAN`, and an array of those is a list. An object, or an array of objects, is `JSON`, so a caller can pass a JSON value or `json_object(...)`. `mcp_args` embeds that JSON instead of quoting it.
 
-A read's scalar macro calls `mcp_text`. A mutation's calls `mcp_call`. A read's table macro calls `mcp_rows`. The mode and the policy are applied when the macro runs, not when it is created. Re-wrap after a mode change if you want the other macro shape.
+A read's scalar macro calls `mcp_text` and returns text. Its table macro calls `mcp_rows`. A mutation's scalar returns `STRUCT(result, is_error)` and its table macro returns those two columns, the same row `CALL MCP` returns. Both come from one `mcp_call`. The mode and the policy are applied when the macro runs, not when it is created. Re-wrap after a mode change if you want the other macro shape.
 
 ```sql
 SELECT * FROM rvbbit.mcp_wrap('gh');
-SELECT * FROM rvbbit.mcp_wrap('gh', 'read_*', schema := 'gh_tools');
+SELECT * FROM rvbbit.mcp_wrap('gh', 'read_*', schema := 'gh');
 SELECT mcp_gh.search('cancel', limit := 5);
 SELECT * FROM mcp_gh.list_directory('.');
+SELECT (mcp_gh.write_note('one')).is_error;
+SELECT * FROM mcp_gh.write_note('one');
+SELECT mcp_gh.edit_file('readme', edits := '[{"old":"a","new":"b"}]'::JSON);
 ```
 
 ### `rvbbit.mcp_unwrap(server VARCHAR, schema VARCHAR = NULL) → TABLE(schema VARCHAR, name VARCHAR, kind VARCHAR)`
 
-Drops every scalar and table macro in that schema. The schema itself stays.
+Drops every scalar and table macro in that schema. The schema itself stays. `SELECT * FROM rvbbit.mcp_unwrap(...)` lists what was dropped. `SELECT rvbbit.mcp_unwrap(...)` is the same drop and returns the count.
 
 ### `rvbbit.mcp_args(key VARCHAR, value ANY, ...) → VARCHAR`
 
-Builds the JSON object the macros pass as tool arguments. A NULL value is omitted. Numbers and booleans stay JSON numbers and booleans. Lists and structs become arrays and objects.
+Builds the JSON object the macros pass as tool arguments. A NULL value is omitted. Numbers and booleans stay JSON numbers and booleans. Lists and structs become arrays and objects. A `JSON` value is parsed and embedded, so it is not quoted a second time.
 
 ### `rvbbit.mcp_is_error(result VARCHAR) → BOOLEAN`
 
@@ -534,10 +537,11 @@ True when that JSON has `"isError": true`. `CALL MCP` uses it for the `is_error`
 
 ### Grammar
 
-Off until `SET active_grammar_extensions = ['rvbbit']`. Both forms name an attached server and a tool that `tools/list` returned. An unknown server or tool is a parser error.
+Off until `SET active_grammar_extensions = ['rvbbit']`. With the grammar off, `FROM MCP`, `JOIN MCP`, and `CALL MCP` followed by `server.tool` raise a parser error that names that setting. Both forms use the attached server name, and also the default wrap schema `mcp_<attach name>` when that server is attached. A tool must be in `tools/list`. An unknown server or tool is a parser error.
 
 ```sql
 SELECT * FROM MCP gh.list_directory(path := '.');
+SELECT message FROM MCP mcp_gh.echo(message := 'hi');
 SELECT * FROM MCP gh.echo('{"message":"hi"}') AS e;
 SELECT * FROM tickets t JOIN MCP gh.echo(message := 'hi') e ON e.message = t.body;
 CALL MCP gh.write_note(text := 'one') WITH IDEMPOTENCY 'idem-9';

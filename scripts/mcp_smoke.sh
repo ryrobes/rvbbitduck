@@ -431,7 +431,14 @@ if [ "$STATUS" -eq 0 ]; then
   echo "$GRAMMAR_OFF" >&2
   exit 1
 fi
-echo "$GRAMMAR_OFF" | grep -q "Parser Error"
+echo "$GRAMMAR_OFF" | grep -q "active_grammar_extensions"
+PLAIN="$(run_sql "LOAD rvbbit; SELEKT 1;" 2>&1 || true)"
+echo "$PLAIN" | grep -q "syntax error"
+if echo "$PLAIN" | grep -q "active_grammar_extensions"; then
+  echo "unrelated syntax error mentioned the MCP grammar:" >&2
+  echo "$PLAIN" >&2
+  exit 1
+fi
 
 echo "wrap, grammar, joins, and CALL MCP"
 PHASE2="$(run_sql "
@@ -451,6 +458,12 @@ WHERE name = 'typed' AND kind = 'scalar';
 SELECT mcp_gh.typed('hello', 3) AS short_typed;
 SELECT mcp_gh.typed('hello', 3, score := 1.5, flag := true, tags := ['a','b']) AS full_typed;
 SELECT message FROM mcp_gh.echo('row') AS echoed;
+LOAD json;
+SELECT mcp_gh.edit_file('readme', edits := '[{\"old\":\"a\",\"new\":\"b\"}]'::JSON, meta := json_object('note', 'n')) AS edited;
+SELECT 'edit-sig:' || arguments FROM rvbbit.mcp_wrap('gh', 'edit_file') WHERE kind = 'scalar';
+SELECT 'wrap-struct:' || (mcp_gh.write_note('wrap')).is_error::VARCHAR;
+SELECT 'wrap-table:' || is_error::VARCHAR FROM mcp_gh.write_note('wrap-table');
+SELECT message FROM MCP mcp_gh.echo(message := 'schema-alias');
 SELECT message FROM MCP gh.echo(message := 'gram') AS named_grammar;
 SELECT message FROM MCP gh.echo('{\"message\":\"pos\"}') AS positional_grammar;
 CREATE TABLE msgs(body VARCHAR);
@@ -474,6 +487,11 @@ need = [
     'typed:{"count":3,"label":"hello"}',
     'typed:{"count":3,"flag":true,"label":"hello","score":1.5,"tags":["a","b"]}',
     "row",
+    "edit-sig:path VARCHAR, edits JSON := NULL, meta JSON := NULL",
+    'edit:{"edits":[{"new":"b","old":"a"}],"meta":{"note":"n"},"path":"readme"}',
+    "wrap-struct:false",
+    "wrap-table:false",
+    "schema-alias",
     "gram",
     "pos",
     "hi|hi",
@@ -595,5 +613,21 @@ SELECT * FROM rvbbit.mcp_wrap('fs', 'echo');
 SELECT mcp_fs.echo('stdio-wrap') AS echoed;
 ")"
 echo "$STDIO_WRAP" | grep -q "stdio-wrap"
+
+echo "unwrap scalar and schema := attach name"
+NAMED="$(run_sql "
+LOAD rvbbit;
+SET rvbbit_ignore_env=true;
+SET active_grammar_extensions=['rvbbit'];
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'http://127.0.0.1:${PORT}/', TOKEN 'sk-mcp-secret');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SELECT * FROM rvbbit.mcp_wrap('gh', 'echo', schema := 'gh');
+SELECT gh.echo('same-name') AS macro_name;
+SELECT message FROM MCP gh.echo(message := 'same-grammar');
+SELECT 'dropped:' || rvbbit.mcp_unwrap('gh', schema := 'gh')::VARCHAR AS dropped;
+")"
+echo "$NAMED" | grep -q "same-name"
+echo "$NAMED" | grep -q "same-grammar"
+echo "$NAMED" | grep -q "dropped:2"
 
 echo "mcp smoke passed"

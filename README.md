@@ -244,13 +244,15 @@ Stdio commands must be absolute paths listed in `rvbbit_mcp_allowed_commands`. A
 
 `mcp_rows` calls the tool once at bind and freezes the columns from that response. An array, or an object that holds one array, becomes columns. An object with no array, such as filesystem `list_directory`'s `{"content":"..."}`, is one row. Otherwise each content block is a row, unless a text block is a JSON array of objects. Details are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 
-`mcp_wrap` creates a scalar macro per tool in schema `mcp_<server>`, and a table macro as well for a read. Required arguments are positional. Optional ones default to NULL and are left out of the JSON. `mcp_unwrap` drops the macros in that schema. The mode and the policy still apply when the macro runs.
+`mcp_wrap` creates a scalar macro and a table macro per tool. The schema defaults to `mcp_<server>`. `schema := 'gh'` uses the attach name instead. A read scalar returns text. A mutation scalar returns `STRUCT(result, is_error)`, and its table macro returns those columns, matching `CALL MCP`. An object argument, or an array of objects, is `JSON`. `mcp_unwrap` as a table lists the dropped macros. As a scalar it returns how many it dropped. The mode and the policy still apply when the macro runs.
 
 ```sql
 SELECT * FROM rvbbit.mcp_wrap('gh');
 SELECT * FROM mcp_gh.list_directory('.');
+SELECT * FROM mcp_gh.create_issue('cancel');
 SET active_grammar_extensions = ['rvbbit'];
 SELECT * FROM MCP gh.list_directory(path := '.');
+SELECT * FROM MCP mcp_gh.list_directory(path := '.');
 CALL MCP gh.create_issue(title := 'cancel') WITH IDEMPOTENCY 'idem-1';
 ```
 

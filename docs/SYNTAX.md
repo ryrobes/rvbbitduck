@@ -337,7 +337,7 @@ Put cheap predicates first in `WHERE`. The functions are volatile, so the planne
 
 ## MCP
 
-`FROM MCP` and `CALL MCP` desugar to `rvbbit.mcp_rows` and `rvbbit.mcp_call`. The server must already be attached, and the tool must be in its tool list. Arguments are `name := value` or one JSON string. `CALL` also takes `WITH IDEMPOTENCY 'key'` or `idempotency_key := 'key'`, and returns one row with `result` and `is_error`.
+`FROM MCP` and `CALL MCP` desugar to `rvbbit.mcp_rows` and `rvbbit.mcp_call`. The server must already be attached, and the tool must be in its tool list. The name is the attach name. `mcp_<attach name>` also works, which is the default schema `mcp_wrap` uses. Arguments are `name := value` or one JSON string. `CALL` also takes `WITH IDEMPOTENCY 'key'` or `idempotency_key := 'key'`, and returns one row with `result` and `is_error`. With the grammar off, those statements fail with a parser error that says to `SET active_grammar_extensions = ['rvbbit']`.
 
 ```sql
 SELECT * FROM MCP gh.list_directory(path := '.');

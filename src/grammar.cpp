@@ -362,11 +362,13 @@ unique_ptr<ParsedExpression> McpJsonArgs(PEGTransformer &transformer, ParseResul
 	return Call("mcp_args", std::move(pairs));
 }
 
-void RequireMcp(const string &server, const string &tool) {
+string RequireMcp(const string &server, const string &tool) {
+	string resolved;
 	string error;
-	if (!McpResolveTool(server, tool, error)) {
+	if (!McpResolveTool(server, tool, resolved, error)) {
 		throw ParserException(error);
 	}
+	return resolved;
 }
 
 string McpAlias(ParseResult &node) {
@@ -398,9 +400,8 @@ arena_ptr<TransformResultValue> FinalizeMcpTable(PEGTransformer &transformer, Pa
 	if (list.GetChildren().size() < 6) {
 		BadShape(parse_result, "FROM MCP");
 	}
-	auto server = AsIdentifier(list.GetChild(2));
+	auto server = RequireMcp(AsIdentifier(list.GetChild(2)), AsIdentifier(list.GetChild(4)));
 	auto tool = AsIdentifier(list.GetChild(4));
-	RequireMcp(server, tool);
 	string ignored;
 	unique_ptr<ParsedExpression> ignored_key;
 	auto json = McpJsonArgs(transformer, list.GetChild(6), ignored, ignored_key);
@@ -428,9 +429,8 @@ arena_ptr<TransformResultValue> FinalizeCallMcp(PEGTransformer &transformer, Par
 	if (list.GetChildren().size() < 6) {
 		BadShape(parse_result, "CALL MCP");
 	}
-	auto server = AsIdentifier(list.GetChild(2));
+	auto server = RequireMcp(AsIdentifier(list.GetChild(2)), AsIdentifier(list.GetChild(4)));
 	auto tool = AsIdentifier(list.GetChild(4));
-	RequireMcp(server, tool);
 	string source;
 	unique_ptr<ParsedExpression> idempotency;
 	auto json = McpJsonArgs(transformer, list.GetChild(6), source, idempotency);

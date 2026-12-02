@@ -159,16 +159,22 @@ SELECT 'please cancel the appointment' MEANS 'wants to cancel';
 ----
 Parser Error
 
-# MCP grammar stays off with the extension.
+# MCP grammar stays off with the extension, and the error names the setting.
 statement error
 SELECT * FROM MCP missing.echo();
 ----
-Parser Error
+active_grammar_extensions
 
 statement error
 CALL MCP missing.write_note();
 ----
-Parser Error
+active_grammar_extensions
+
+# A parse error that is not MCP keeps the ordinary syntax error.
+statement error
+SELEKT 1;
+----
+syntax error
 
 statement ok
 SET active_grammar_extensions = ['rvbbit'];

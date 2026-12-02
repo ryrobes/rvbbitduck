@@ -43,6 +43,9 @@ jobs:
 
       - name: Real transport against a local server
         run: bash ./scripts/transport_smoke.sh
+
+      - name: MCP HTTP and stdio smoke
+        run: bash ./scripts/mcp_smoke.sh
         env:
           CC: gcc
           CXX: g++

@@ -365,7 +365,8 @@ void EnsureCache(Engine &engine, const string &path) {
 	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ;"
 	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS cost_nano BIGINT;"
 	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS provider VARCHAR;"
-	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS base_host VARCHAR;");
+	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS base_host VARCHAR;"
+	    "CREATE TABLE IF NOT EXISTS mcp_attached(name VARCHAR PRIMARY KEY, secret_name VARCHAR NOT NULL);");
 	if (created->HasError()) {
 		throw InvalidInputException("rvbbit persistent cache: " + created->GetError());
 	}
@@ -1846,6 +1847,59 @@ string CanonicalEmbedModel(string model) {
 		return DEFAULT_EMBED_MODEL;
 	}
 	return model;
+}
+
+void McpSaveAttachment(ClientContext &context, const string &name, const string &secret_name) {
+	auto path = SettingString(context, "rvbbit_cache_path", "");
+	if (path.empty()) {
+		return;
+	}
+	auto &engine = Engine::Get();
+	std::lock_guard<std::mutex> lock(engine.mu);
+	SyncCache(engine, path);
+	auto prepared = engine.cache_con->Prepare("INSERT OR REPLACE INTO mcp_attached(name, secret_name) VALUES (?, ?)");
+	if (prepared->HasError()) {
+		throw InvalidInputException("rvbbit mcp: " + prepared->GetError());
+	}
+	vector<Value> values {Value(name), Value(secret_name)};
+	auto inserted = prepared->Execute(values);
+	if (inserted->HasError()) {
+		throw InvalidInputException("rvbbit mcp: " + inserted->GetError());
+	}
+	CheckpointCache(*engine.cache_con);
+}
+
+void McpDropAttachment(ClientContext &context, const string &name) {
+	auto path = SettingString(context, "rvbbit_cache_path", "");
+	if (path.empty()) {
+		return;
+	}
+	auto &engine = Engine::Get();
+	std::lock_guard<std::mutex> lock(engine.mu);
+	SyncCache(engine, path);
+	ExecCache(*engine.cache_con, "DELETE FROM mcp_attached WHERE name = " + SqlQuote(name));
+	CheckpointCache(*engine.cache_con);
+}
+
+vector<std::pair<string, string>> McpLoadAttachments(ClientContext &context) {
+	vector<std::pair<string, string>> rows;
+	auto path = SettingString(context, "rvbbit_cache_path", "");
+	if (path.empty()) {
+		return rows;
+	}
+	auto &engine = Engine::Get();
+	std::lock_guard<std::mutex> lock(engine.mu);
+	SyncCache(engine, path);
+	auto loaded = engine.cache_con->Query("SELECT name, secret_name FROM mcp_attached ORDER BY name");
+	if (loaded->HasError()) {
+		throw InvalidInputException("rvbbit mcp: " + loaded->GetError());
+	}
+	while (auto chunk = loaded->Fetch()) {
+		for (idx_t i = 0; i < chunk->size(); i++) {
+			rows.emplace_back(StringValue::Get(chunk->GetValue(0, i)), StringValue::Get(chunk->GetValue(1, i)));
+		}
+	}
+	return rows;
 }
 
 } // namespace rvbbit

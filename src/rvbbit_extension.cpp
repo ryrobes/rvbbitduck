@@ -19,6 +19,8 @@
 namespace duckdb {
 namespace rvbbit {
 
+void RegisterMcpFunctions(ExtensionLoader &loader);
+
 void RegisterDecisionFunctions(ExtensionLoader &loader);
 void RegisterEmbeddingFunctions(ExtensionLoader &loader);
 void RegisterLlmFunctions(ExtensionLoader &loader);
@@ -90,6 +92,24 @@ unique_ptr<BaseSecret> CreateProviderSecret(ClientContext &, CreateSecretInput &
 	return std::move(secret);
 }
 
+unique_ptr<BaseSecret> CreateMcpSecret(ClientContext &, CreateSecretInput &input) {
+	vector<string> scope = input.scope.empty() ? vector<string> {"rvbbit_mcp"} : input.scope;
+	auto secret = make_uniq<KeyValueSecret>(std::move(scope), input.type, input.provider, input.name);
+	secret->TrySetValue("transport", input);
+	secret->TrySetValue("url", input);
+	secret->TrySetValue("token", input);
+	secret->TrySetValue("key", input);
+	secret->TrySetValue("command", input);
+	secret->TrySetValue("args", input);
+	secret->TrySetValue("env", input);
+	secret->TrySetValue("headers", input);
+	secret->redact_keys.insert(Identifier("token"));
+	secret->redact_keys.insert(Identifier("key"));
+	secret->redact_keys.insert(Identifier("env"));
+	secret->redact_keys.insert(Identifier("headers"));
+	return std::move(secret);
+}
+
 void RegisterSecret(ExtensionLoader &loader) {
 	SecretType secret_type;
 	secret_type.name = "openrouter";
@@ -127,6 +147,26 @@ void RegisterSecret(ExtensionLoader &loader) {
 	provider.named_parameters["max_concurrency"] = LogicalType::INTEGER;
 	provider.named_parameters["decisions"] = LogicalType::BOOLEAN;
 	loader.RegisterFunction(provider);
+
+	SecretType mcp_type;
+	mcp_type.name = "rvbbit_mcp";
+	mcp_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+	mcp_type.default_provider = "config";
+	loader.RegisterSecretType(mcp_type);
+
+	CreateSecretFunction mcp;
+	mcp.secret_type = "rvbbit_mcp";
+	mcp.provider = "config";
+	mcp.function = CreateMcpSecret;
+	mcp.named_parameters["transport"] = LogicalType::VARCHAR;
+	mcp.named_parameters["url"] = LogicalType::VARCHAR;
+	mcp.named_parameters["token"] = LogicalType::VARCHAR;
+	mcp.named_parameters["key"] = LogicalType::VARCHAR;
+	mcp.named_parameters["command"] = LogicalType::VARCHAR;
+	mcp.named_parameters["args"] = LogicalType::LIST(LogicalType::VARCHAR);
+	mcp.named_parameters["env"] = LogicalType::VARCHAR;
+	mcp.named_parameters["headers"] = LogicalType::VARCHAR;
+	loader.RegisterFunction(mcp);
 }
 
 void VersionFunction(DataChunk &args, ExpressionState &, Vector &result) {
@@ -502,6 +542,24 @@ void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(Identifier("rvbbit_tls_verify"),
 	                          "Verify TLS certificates. Tests against a local mock set this to false.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption(Identifier("rvbbit_mcp_allowed_commands"),
+	                          "Comma-separated absolute paths allowed for stdio MCP servers. Empty denies every "
+	                          "stdio command. Locked by lock_configuration.",
+	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption(Identifier("rvbbit_mcp_policy"),
+	                          "JSON allow/deny policy, or a path to a JSON file, for MCP reads and mutations. Empty "
+	                          "allows every attached tool. Locked by lock_configuration.",
+	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption(Identifier("rvbbit_mcp_max_mutations"),
+	                          "Maximum MCP mutations in one query. Locked by lock_configuration.",
+	                          LogicalType::INTEGER, Value::INTEGER(100));
+	config.AddExtensionOption(Identifier("rvbbit_mcp_allow_in_txn"),
+	                          "Allow MCP mutations inside an explicit transaction. Locked by lock_configuration.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption(Identifier("rvbbit_mcp_server_concurrency"),
+	                          "In-flight HTTP MCP calls per attached server. stdio stays at one. Locked by "
+	                          "lock_configuration.",
+	                          LogicalType::INTEGER, Value::INTEGER(4));
 
 	rvbbit::RegisterSecret(loader);
 	rvbbit::RegisterSupport(loader);
@@ -510,6 +568,7 @@ void LoadInternal(ExtensionLoader &loader) {
 	rvbbit::RegisterLlmFunctions(loader);
 	rvbbit::RegisterOperatorFunctions(loader);
 	rvbbit::RegisterGrammar(loader);
+	rvbbit::RegisterMcpFunctions(loader);
 }
 
 void RvbbitExtension::Load(ExtensionLoader &loader) {

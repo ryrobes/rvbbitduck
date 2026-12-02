@@ -174,6 +174,7 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 | Ledger | `ledger`, `spend`, `ledger_reset` |
 | Operator DDL | `create_operator`, `set_operator_retry`, `set_operator_wards`, `set_operator_takes`, `operators` |
 | Session | `version`, `key_source`, `secret_configured`, `grammar_registered`, `cache_purge`, `cache_clear_memory`, `cache_stats`, `http_log`, `http_log_reset`, `max_post_batch`, `mock_reset`, `mock_fail_next`, `mock_noul` |
+| MCP | `mcp_attach`, `mcp_detach`, `mcp_probe`, `mcp_servers`, `mcp_tools`, `mcp_resources`, `mcp_calls`, `mcp_call`, `mcp_text`, `mcp_rows` |
 
 `MEANS`, `ABOUT`, `NEAR`, `ABOVE`, `SUPPORTS`, `CONTRADICTS`, `IMPLIES`, `SEMANTIC CASE`, `DECIDE`, and `CREATE DECISION TREE` are the grammar forms. Turn them on with `SET active_grammar_extensions = ['rvbbit']`.
 
@@ -197,6 +198,11 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 | `rvbbit_timeout_sec` | `60` | Timeout for one POST. Connect timeout is 10 seconds. |
 | `rvbbit_tls_verify` | `true` | Set false only for a local certificate, as `scripts/transport_smoke.sh` does. |
 | `rvbbit_ignore_env` | `false` | Ignore `OPENROUTER_API_KEY`. |
+| `rvbbit_mcp_allowed_commands` | empty | Exact absolute paths allowed to spawn for stdio MCP. Empty denies all stdio. `lock_configuration` freezes it. |
+| `rvbbit_mcp_policy` | empty | JSON, or a path to JSON, allowing or denying server tools for read and mutate. Empty allows every attached tool. `lock_configuration` freezes it. |
+| `rvbbit_mcp_max_mutations` | `100` | MCP mutations allowed in one query. `lock_configuration` freezes it. |
+| `rvbbit_mcp_allow_in_txn` | `false` | Permit a mutation inside `BEGIN`. `lock_configuration` freezes it. |
+| `rvbbit_mcp_server_concurrency` | `4` | In-flight HTTP calls per MCP server. stdio stays at one. `lock_configuration` freezes it. |
 
 `rvbbit.cache_stats()`, `rvbbit.cache_purge()`, `rvbbit.cache_clear_memory()`, and `rvbbit.http_log()` inspect the engine. `mock_reset`, `mock_fail_next`, and `mock_noul` exist so tests can force a score or a 429 without a socket.
 
@@ -222,6 +228,18 @@ SELECT rvbbit.embed('cancel the order');
 That is the shape for a vLLM or llama.cpp server. `API 'openai'` has no decisions endpoint unless you add `DECISIONS true`, which also posts `POST {origin}/api/alpha/decisions`. Without it, a decision or `locate` call names the provider and says a chat structured-output fallback is not implemented yet. `API 'openrouter'` uses the OpenRouter paths on that origin. `ledger()` adds `provider` and `base_host`. Calls elsewhere cost 0 unless the response reports `usage.cost`. The cache key includes the provider and the base URL.
 
 `model :=` is accepted on `truth`, `truth_score`, `choose`, `decide`, `semantic_case`, `prompt`, the tree runners, `embed`, `locate`, and `truth_rank`. Catalog operators, aggregates, and the embedding table functions follow the session setting. A per-call argument on those is planned. The parse rules and secret options are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
+
+## MCP
+
+`rvbbit.mcp_attach`, `mcp_call`, `mcp_text`, and `mcp_rows` talk to a Model Context Protocol server from SQL. HTTP (streamable, plus legacy SSE) and stdio both run inside this extension. The secret type is `rvbbit_mcp`, not duckdb_mcp's attach form.
+
+```sql
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'https://mcp.example/mcp', TOKEN '...');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+SELECT rvbbit.mcp_text('gh', 'search', '{"q":"cancel"}');
+```
+
+Stdio commands must be absolute paths listed in `rvbbit_mcp_allowed_commands`. Reads can be cached. Mutations are not, and they are refused inside an explicit transaction unless `rvbbit_mcp_allow_in_txn` is set. Leave `rvbbit_mcp_policy` empty only for a trusted local session. A front door should deny by default and then `SET lock_configuration = true`. Details and the catalog tables are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md). `FROM MCP` and a wrap helper that creates a macro per tool are a later phase.
 
 ## Next
 

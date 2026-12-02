@@ -205,6 +205,11 @@ void MockNoul(string state_substr, string instruction_substr, double score);
 
 //! Named decision trees, stored in memory and in the persistent cache when set.
 bool SaveTree(ClientContext &context, const string &name, const string &tree_json);
+
+//! Attached MCP server names only. The secret itself stays in the secret manager.
+void McpSaveAttachment(ClientContext &context, const string &name, const string &secret_name);
+void McpDropAttachment(ClientContext &context, const string &name);
+vector<std::pair<string, string>> McpLoadAttachments(ClientContext &context);
 bool LoadTree(ClientContext &context, const string &name, string &tree_json_out);
 bool DropTree(ClientContext &context, const string &name);
 

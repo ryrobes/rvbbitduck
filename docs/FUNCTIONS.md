@@ -417,6 +417,70 @@ SELECT rvbbit.embed('cancel the order', model := 'gpu:bge-m3');
 SET rvbbit_decision_model = 'http://192.168.1.50:8000/jev-local';
 ```
 
+## MCP
+
+Phase 1 is SQL only. There is no agent loop. Names stay in the `rvbbit` schema so this extension can load beside duckdb_mcp. It does not register `ATTACH ... (TYPE mcp)` or `mcp_call_tool`. A later phase can add a wrap helper and `FROM MCP` / `CALL MCP` grammar on these same names.
+
+### `rvbbit.mcp_attach(name VARCHAR, secret VARCHAR) → VARCHAR`
+
+Connects a `rvbbit_mcp` secret and initializes the server.
+
+```sql
+CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'https://example.test/mcp', TOKEN '...');
+SELECT rvbbit.mcp_attach('gh', 'gh');
+-- attached gh (http, 2025-03-26, 4 tools)
+```
+
+Stdio secrets use an absolute `COMMAND`, a list `ARGS`, and a JSON `ENV`. The command must be listed exactly in `rvbbit_mcp_allowed_commands`. One child stays up and is restarted after a crash.
+
+### `rvbbit.mcp_detach(name VARCHAR) → BOOLEAN`
+
+Closes the session and, for stdio, reaps the child.
+
+### `rvbbit.mcp_probe(name VARCHAR) → STRUCT(server_name VARCHAR, protocol VARCHAR, latency_ms BIGINT, tool_count BIGINT, transport VARCHAR)`
+
+Refreshes the tool list and returns server info.
+
+### `rvbbit.mcp_servers() → TABLE(name VARCHAR, secret_name VARCHAR, transport VARCHAR, endpoint VARCHAR, protocol VARCHAR, connected BOOLEAN, tool_count BIGINT)`
+
+### `rvbbit.mcp_tools(server VARCHAR) → TABLE(name VARCHAR, description VARCHAR, input_schema VARCHAR, read_only BOOLEAN, destructive BOOLEAN, idempotent BOOLEAN)`
+
+`read_only` is the tool's `readOnlyHint`.
+
+### `rvbbit.mcp_resources(server VARCHAR) → TABLE(uri VARCHAR, name VARCHAR, description VARCHAR, mime_type VARCHAR)`
+
+### `rvbbit.mcp_calls() → TABLE(seq BIGINT, server VARCHAR, tool VARCHAR, mode VARCHAR, is_error BOOLEAN, transport_error VARCHAR, latency_ms BIGINT, idempotency_key VARCHAR, cache_hit BOOLEAN, recorded_at TIMESTAMPTZ)`
+
+The audit log. The same call is also a `ledger()` row with `kind = 'mcp'`. Tokens and env values are not stored.
+
+### `rvbbit.mcp_call(server VARCHAR, tool VARCHAR, args ANY, idempotency_key VARCHAR = NULL) → VARCHAR`
+
+`args` is a JSON string or a struct. The result is JSON `{content, isError, structuredContent}`. `isError` stays a row, not an exception. A transport failure raises and is still logged. `idempotency_key` is logged and sent as `_meta.idempotencyKey`.
+
+### `rvbbit.mcp_text(server VARCHAR, tool VARCHAR, args ANY, idempotency_key VARCHAR = NULL) → VARCHAR`
+
+The text parts of that result.
+
+### `rvbbit.mcp_rows(server VARCHAR, tool VARCHAR, args ANY) → TABLE(...)`
+
+Unwraps a read-only tool's structured list into columns. Mutations are rejected here. Use `mcp_call` for those.
+
+Reads (`readOnlyHint` true) are cached, deduped inside a chunk, and retried. Mutations are never cached, deduped, or retried. `rvbbit_mcp_max_mutations` (default 100) caps them per query. Inside `BEGIN`, a mutation errors unless `rvbbit_mcp_allow_in_txn` is true.
+
+Empty `rvbbit_mcp_policy` allows every attached tool. That is the trusted-local model: you trust the SQL session, and the stdio allow-list is the process boundary. A front door such as Quack should set a deny-by-default policy, then `SET lock_configuration = true` so the query cannot widen it:
+
+```sql
+SET rvbbit_mcp_policy = '{
+  "default": "deny",
+  "read": {"gh": ["echo", "get_*"]},
+  "mutate": {"gh": ["create_issue"]}
+}';
+SET rvbbit_mcp_allowed_commands = '/usr/bin/python3';
+SET lock_configuration = true;
+```
+
+`deny` blocks even when `default` is allow. A server key replaces `*`. A tool pattern may end in `*`. `enable_external_access = false` refuses every MCP call. Attached server names can be stored in `rvbbit_cache_path`. The secret is not copied there.
+
 ## Settings and the secret
 
 Session settings are in the README settings table. The secret is `CREATE SECRET`:

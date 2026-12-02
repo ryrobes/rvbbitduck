@@ -1,0 +1,13 @@
+# name: test/sql/mcp_external.test
+# description: MCP is refused when enable_external_access is false
+# group: [sql]
+
+require rvbbit
+
+statement ok
+SET enable_external_access=false;
+
+statement error
+SELECT rvbbit.mcp_attach('x', 'missing');
+----
+enable_external_access

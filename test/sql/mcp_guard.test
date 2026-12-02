@@ -1,0 +1,32 @@
+# name: test/sql/mcp_guard.test
+# description: stdio MCP is denied unless the command is allow-listed, and the list locks
+# group: [sql]
+
+require rvbbit
+
+statement ok
+CREATE SECRET bare (TYPE rvbbit_mcp, TRANSPORT 'stdio', COMMAND '/bin/true');
+
+statement error
+SELECT rvbbit.mcp_attach('nope', 'bare');
+----
+allowed_commands
+
+statement ok
+SET rvbbit_mcp_allowed_commands='/tmp/not-the-command';
+
+statement error
+SELECT rvbbit.mcp_attach('nope', 'bare');
+----
+allowed_commands
+
+statement ok
+SET rvbbit_mcp_max_mutations=1;
+
+statement ok
+SET lock_configuration=true;
+
+statement error
+SET rvbbit_mcp_allowed_commands='/bin/true';
+----
+locked

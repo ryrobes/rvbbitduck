@@ -127,11 +127,12 @@ struct LedgerRow {
 	string endpoint;
 	int64_t prompt_tokens = 0;
 	int64_t completion_tokens = 0;
-	double cost = 0;
+	//! Cost in billionths of a dollar (1e-9). Sums of these match spend().cost exactly.
+	int64_t cost_nano = 0;
 	bool cache_hit = false;
 	int64_t latency_ms = 0;
 	int32_t status = 0;
-	//! Microseconds since the Unix epoch. 0 when a persisted row has no timestamp.
+	//! UTC microseconds since the Unix epoch. 0 when a persisted row has no timestamp.
 	int64_t recorded_at = 0;
 };
 
@@ -141,11 +142,13 @@ struct SpendSummary {
 	int64_t cache_hits = 0;
 	int64_t prompt_tokens = 0;
 	int64_t completion_tokens = 0;
-	double cost = 0;
+	int64_t cost_nano = 0;
 };
 
 vector<HttpLogRow> HttpLogSnapshot();
 void HttpLogReset();
+//! Largest chat/decision/embed POST issued since the last http_log_reset, in distinct bodies.
+int64_t MaxPostBatch();
 vector<LedgerRow> LedgerSnapshot(ClientContext &context);
 SpendSummary SpendSnapshot(ClientContext &context);
 void LedgerReset(ClientContext &context);

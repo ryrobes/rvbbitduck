@@ -37,7 +37,7 @@ The extension you `LOAD` is named `rvbbit`. Functions live in the `rvbbit` schem
 - `truth_rank` follows the live Jev score shape: `criteria` is an array, and the answer is a numeric index plus a `legend`. Calliope 1.2.3 has no score-question SQL. The label returned is `legend[argmax(probabilities)]`, or the rounded index when probabilities are absent.
 - A WASM HTTP transport is only a hook. `__EMSCRIPTEN__` builds raise a clear error instead of linking libcurl.
 - `classify_collection`, `summarize_collection`, `consensus`, and `collection_themes` are real `GROUP BY` aggregates. A group keeps at most 48 distinct texts (each truncated to 400 characters). Groups larger than 12 texts are reduced in chunks of 12, then reduced again. Per-row `themes(text)` still returns that one text's list.
-- `rvbbit.ledger()` records each OpenRouter call and each cache hit (model, endpoint, token counts, cost, latency, status, `recorded_at`). `rvbbit.spend()` totals them and rounds `cost` to 6 decimal places. Cache hits cost 0. The API key is not stored. When `rvbbit_cache_path` is set, the same rows are appended to a `ledger` table in that file.
+- `rvbbit.ledger()` records each OpenRouter call and each cache hit (model, endpoint, token counts, cost, latency, status, `recorded_at`). `recorded_at` is `TIMESTAMPTZ` in UTC. `ledger().cost` and `rvbbit.spend()` use `DECIMAL(18,9)`, and the spend total is the exact sum of the ledger rows. Cache hits cost 0. The API key is not stored. When `rvbbit_cache_path` is set, the same rows are appended to a `ledger` table in that file.
 
 ## Install and build
 

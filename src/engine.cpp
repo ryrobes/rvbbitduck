@@ -114,6 +114,7 @@ public:
 	int64_t misses = 0;
 	int64_t l2_hits = 0;
 	int64_t http_calls = 0;
+	int64_t max_post_batch = 0;
 	int32_t cache_capacity = 10000;
 	vector<CacheEntry> lru;
 
@@ -225,6 +226,17 @@ string Endpoint(const ProviderConfig &provider, const string &kind) {
 	return provider.base_url + "/api/alpha/decisions";
 }
 
+void MigrateLedger(Connection &con);
+string QueryOne(Connection &con, const string &sql, bool &found);
+
+int64_t NanoCost(double cost) {
+	if (!std::isfinite(cost) || cost <= 0) {
+		return 0;
+	}
+	auto scaled = std::llround(cost * 1000000000.0);
+	return scaled < 0 ? 0 : scaled;
+}
+
 void EnsureCache(Engine &engine, const string &path) {
 	if (path.empty()) {
 		return;
@@ -242,10 +254,33 @@ void EnsureCache(Engine &engine, const string &path) {
 	    "CREATE TABLE IF NOT EXISTS trees(name VARCHAR PRIMARY KEY, tree_json VARCHAR NOT NULL);"
 	    "CREATE TABLE IF NOT EXISTS ledger(seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR, "
 	    "prompt_tokens BIGINT, completion_tokens BIGINT, cost DOUBLE, cache_hit BOOLEAN, latency_ms BIGINT, "
-	    "status INTEGER, recorded_at TIMESTAMP);"
-	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMP;");
+	    "status INTEGER, recorded_at TIMESTAMPTZ, cost_nano BIGINT);"
+	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ;"
+	    "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS cost_nano BIGINT;");
 	if (created->HasError()) {
 		throw InvalidInputException("rvbbit persistent cache: " + created->GetError());
+	}
+	MigrateLedger(*engine.cache_con);
+}
+
+void MigrateLedger(Connection &con) {
+	bool found = false;
+	auto kind = QueryOne(con,
+	                     "SELECT data_type FROM information_schema.columns WHERE table_name = 'ledger' AND "
+	                     "column_name = 'recorded_at'",
+	                     found);
+	if (found && kind.find("TIME ZONE") == string::npos) {
+		// Naive values written by older builds are UTC instants.
+		auto altered = con.Query(
+		    "ALTER TABLE ledger ALTER recorded_at TYPE TIMESTAMPTZ USING recorded_at AT TIME ZONE 'UTC'");
+		if (altered->HasError()) {
+			throw InvalidInputException("rvbbit ledger: " + altered->GetError());
+		}
+	}
+	auto backfill = con.Query(
+	    "UPDATE ledger SET cost_nano = CAST(round(cost * 1000000000) AS BIGINT) WHERE cost_nano IS NULL");
+	if (backfill->HasError()) {
+		throw InvalidInputException("rvbbit ledger: " + backfill->GetError());
 	}
 }
 
@@ -254,8 +289,9 @@ void Engine::RememberLedger(ClientContext &context, LedgerRow row) {
 	auto path = SettingString(context, "rvbbit_cache_path", "");
 	if (!path.empty() && (!ledger_loaded || ledger_loaded_path != path)) {
 		EnsureCache(*this, path);
-		auto loaded = cache_con->Query("SELECT seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, "
-		                               "cache_hit, latency_ms, status, recorded_at FROM ledger ORDER BY seq");
+		auto loaded = cache_con->Query(
+		    "SELECT seq, kind, model, endpoint, prompt_tokens, completion_tokens, cost, "
+		    "cache_hit, latency_ms, status, recorded_at, cost_nano FROM ledger ORDER BY seq");
 		if (loaded->HasError()) {
 			throw InvalidInputException("rvbbit ledger: " + loaded->GetError());
 		}
@@ -269,13 +305,19 @@ void Engine::RememberLedger(ClientContext &context, LedgerRow row) {
 					stored.endpoint = StringValue::Get(chunk->GetValue(3, i));
 					stored.prompt_tokens = chunk->GetValue(4, i).GetValue<int64_t>();
 					stored.completion_tokens = chunk->GetValue(5, i).GetValue<int64_t>();
-					stored.cost = chunk->GetValue(6, i).GetValue<double>();
+					auto cost = chunk->GetValue(6, i);
 					stored.cache_hit = chunk->GetValue(7, i).GetValue<bool>();
 					stored.latency_ms = chunk->GetValue(8, i).GetValue<int64_t>();
 					stored.status = chunk->GetValue(9, i).GetValue<int32_t>();
 					auto recorded = chunk->GetValue(10, i);
 					if (!recorded.IsNull()) {
-						stored.recorded_at = recorded.GetValue<timestamp_t>().value;
+						stored.recorded_at = recorded.GetValue<timestamp_tz_t>().value;
+					}
+					auto nano = chunk->GetValue(11, i);
+					if (!nano.IsNull()) {
+						stored.cost_nano = nano.GetValue<int64_t>();
+					} else if (!cost.IsNull()) {
+						stored.cost_nano = NanoCost(cost.GetValue<double>());
 					}
 					ledger.push_back(std::move(stored));
 					ledger_seq = std::max(ledger_seq, ledger.back().seq);
@@ -296,7 +338,7 @@ void Engine::RememberLedger(ClientContext &context, LedgerRow row) {
 	if (path.empty()) {
 		return;
 	}
-	auto prepared = cache_con->Prepare("INSERT INTO ledger VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+	auto prepared = cache_con->Prepare("INSERT INTO ledger VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 	if (prepared->HasError()) {
 		throw InvalidInputException("rvbbit ledger: " + prepared->GetError());
 	}
@@ -306,11 +348,12 @@ void Engine::RememberLedger(ClientContext &context, LedgerRow row) {
 	                      Value(row.endpoint),
 	                      Value::BIGINT(row.prompt_tokens),
 	                      Value::BIGINT(row.completion_tokens),
-	                      Value::DOUBLE(row.cost),
+	                      Value::DOUBLE(static_cast<double>(row.cost_nano) / 1000000000.0),
 	                      Value::BOOLEAN(row.cache_hit),
 	                      Value::BIGINT(row.latency_ms),
 	                      Value::INTEGER(row.status),
-	                      Value::TIMESTAMP(timestamp_t(row.recorded_at))};
+	                      Value::TIMESTAMPTZ(timestamp_tz_t(row.recorded_at)),
+	                      Value::BIGINT(row.cost_nano)};
 	auto inserted = prepared->Execute(values);
 	if (inserted->HasError()) {
 		throw InvalidInputException("rvbbit ledger: " + inserted->GetError());
@@ -523,7 +566,7 @@ Json MockDecision(const Json &request) {
 	response.Set("model", Json::String(requested + "-mock"));
 	response.Set("answers", std::move(answers));
 	Json usage = Json::Object();
-	usage.Set("cost", Json::Number(0));
+	usage.Set("cost", Json::Number(17.0 / 1000000000.0));
 	usage.Set("input_tokens", Json::Number(1));
 	usage.Set("output_tokens", Json::Number(1));
 	usage.Set("total_tokens", Json::Number(2));
@@ -1076,6 +1119,12 @@ vector<FetchResult> FetchPost(ClientContext &context, const string &kind, vector
 		}
 	}
 	vector<FetchResult> unique_results(unique.size());
+	if (!unique.empty()) {
+		std::lock_guard<std::mutex> lock(engine.mu);
+		if (static_cast<int64_t>(unique.size()) > engine.max_post_batch) {
+			engine.max_post_batch = static_cast<int64_t>(unique.size());
+		}
+	}
 	if (!unique.empty() && settings.transport == "live" && provider.api_key.empty()) {
 		throw InvalidInputException(
 		    "OpenRouter API key is not configured. CREATE SECRET (TYPE openrouter, KEY '...') or set OPENROUTER_API_KEY.");
@@ -1255,6 +1304,13 @@ void HttpLogReset() {
 	std::lock_guard<std::mutex> lock(engine.mu);
 	engine.log.clear();
 	engine.http_calls = 0;
+	engine.max_post_batch = 0;
+}
+
+int64_t MaxPostBatch() {
+	auto &engine = Engine::Get();
+	std::lock_guard<std::mutex> lock(engine.mu);
+	return engine.max_post_batch;
 }
 
 void MockReset() {
@@ -1385,7 +1441,7 @@ void FillUsage(const string &response, LedgerRow &row) {
 		}
 		auto cost = usage->Find("cost");
 		if (cost && cost->IsNumber() && std::isfinite(cost->num) && cost->num >= 0) {
-			row.cost = cost->num;
+			row.cost_nano = NanoCost(cost->num);
 		}
 	} catch (const std::exception &) {
 	}
@@ -1420,7 +1476,7 @@ void RecordCacheHit(ClientContext &context, const string &kind, const string &mo
 	row.endpoint = "cache";
 	row.cache_hit = true;
 	row.status = 200;
-	row.cost = 0;
+	row.cost_nano = 0;
 	row.recorded_at = NowMicros();
 	Engine::Get().RememberLedger(context, std::move(row));
 }
@@ -1443,14 +1499,13 @@ SpendSummary SpendSnapshot(ClientContext &context) {
 		summary.requests++;
 		summary.prompt_tokens += row.prompt_tokens;
 		summary.completion_tokens += row.completion_tokens;
-		summary.cost += row.cost;
+		summary.cost_nano += row.cost_nano;
 		if (row.cache_hit) {
 			summary.cache_hits++;
 		} else {
 			summary.http_requests++;
 		}
 	}
-	summary.cost = std::round(summary.cost * 1000000.0) / 1000000.0;
 	return summary;
 }
 

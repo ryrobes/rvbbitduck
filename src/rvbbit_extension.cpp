@@ -125,6 +125,13 @@ void CacheClearFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+void MaxPostBatchFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	auto value = Value::BIGINT(MaxPostBatch());
+	for (idx_t row = 0; row < args.size(); row++) {
+		result.SetValue(row, value);
+	}
+}
+
 void HttpResetFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	HttpLogReset();
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -254,9 +261,9 @@ unique_ptr<FunctionData> LedgerBind(ClientContext &, TableFunctionBindInput &, v
 	         Identifier("latency_ms"),
 	         Identifier("status"),
 	         Identifier("recorded_at")};
-	return_types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::DOUBLE,  LogicalType::BOOLEAN,
-	                LogicalType::BIGINT,  LogicalType::INTEGER, LogicalType::TIMESTAMP};
+	return_types = {LogicalType::BIGINT,  LogicalType::VARCHAR,   LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::BIGINT,  LogicalType::BIGINT,    LogicalType::DECIMAL(18, 9), LogicalType::BOOLEAN,
+	                LogicalType::BIGINT,  LogicalType::INTEGER,   LogicalType::TIMESTAMP_TZ};
 	return make_uniq<TableFunctionData>();
 }
 
@@ -277,14 +284,14 @@ void LedgerScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 		output.data[3].SetValue(count, Value(row.endpoint));
 		output.data[4].SetValue(count, Value::BIGINT(row.prompt_tokens));
 		output.data[5].SetValue(count, Value::BIGINT(row.completion_tokens));
-		output.data[6].SetValue(count, Value::DOUBLE(row.cost));
+		output.data[6].SetValue(count, Value::DECIMAL(row.cost_nano, 18, 9));
 		output.data[7].SetValue(count, Value::BOOLEAN(row.cache_hit));
 		output.data[8].SetValue(count, Value::BIGINT(row.latency_ms));
 		output.data[9].SetValue(count, Value::INTEGER(row.status));
 		if (row.recorded_at == 0) {
 			output.data[10].SetValue(count, Value(LogicalType::TIMESTAMP));
 		} else {
-			output.data[10].SetValue(count, Value::TIMESTAMP(timestamp_t(row.recorded_at)));
+			output.data[10].SetValue(count, Value::TIMESTAMPTZ(timestamp_tz_t(row.recorded_at)));
 		}
 		count++;
 	}
@@ -301,7 +308,7 @@ unique_ptr<FunctionData> SpendBind(ClientContext &, TableFunctionBindInput &, ve
 	names = {Identifier("requests"),     Identifier("http_requests"), Identifier("cache_hits"),
 	         Identifier("prompt_tokens"), Identifier("completion_tokens"), Identifier("cost")};
 	return_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
-	                LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DECIMAL(12, 6)};
+	                LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DECIMAL(18, 9)};
 	return make_uniq<TableFunctionData>();
 }
 
@@ -323,8 +330,7 @@ void SpendScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 	output.data[2].SetValue(0, Value::BIGINT(state.summary.cache_hits));
 	output.data[3].SetValue(0, Value::BIGINT(state.summary.prompt_tokens));
 	output.data[4].SetValue(0, Value::BIGINT(state.summary.completion_tokens));
-	auto micros = std::llround(state.summary.cost * 1000000.0);
-	output.data[5].SetValue(0, Value::DECIMAL(static_cast<int64_t>(micros), 12, 6));
+	output.data[5].SetValue(0, Value::DECIMAL(state.summary.cost_nano, 18, 9));
 	output.SetCardinalityUnsafe(1);
 }
 
@@ -351,6 +357,7 @@ void RegisterSupport(ExtensionLoader &loader) {
 	loader.RegisterFunction(VolatileFun("cache_purge", {}, LogicalType::BOOLEAN, CachePurgeFunction));
 	loader.RegisterFunction(VolatileFun("cache_clear_memory", {}, LogicalType::BOOLEAN, CacheClearFunction));
 	loader.RegisterFunction(VolatileFun("http_log_reset", {}, LogicalType::BOOLEAN, HttpResetFunction));
+	loader.RegisterFunction(VolatileFun("max_post_batch", {}, LogicalType::BIGINT, MaxPostBatchFunction));
 	loader.RegisterFunction(VolatileFun("mock_reset", {}, LogicalType::BOOLEAN, MockResetFunction));
 	loader.RegisterFunction(VolatileFun(
 	    "mock_fail_next",

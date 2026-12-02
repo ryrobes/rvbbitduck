@@ -29,7 +29,12 @@ SELECT kind, status, cache_hit, cost, prompt_tokens, completion_tokens
 FROM rvbbit.ledger()
 WHERE NOT cache_hit;
 ----
-decision	200	false	0.0	1	1
+decision	200	false	0.000000017	1	1
+
+query I
+SELECT typeof(recorded_at) FROM rvbbit.ledger() WHERE NOT cache_hit;
+----
+TIMESTAMP WITH TIME ZONE
 
 query I
 SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel');
@@ -39,12 +44,17 @@ true
 query III
 SELECT cache_hit, cost, endpoint FROM rvbbit.ledger() WHERE cache_hit;
 ----
-true	0.0	cache
+true	0.000000000	cache
 
 query III
 SELECT http_requests, cache_hits, cost FROM rvbbit.spend();
 ----
-1	1	0.000000
+1	1	0.000000017
+
+query I
+SELECT (SELECT cost FROM rvbbit.spend()) = (SELECT sum(cost) FROM rvbbit.ledger());
+----
+true
 
 query I
 SELECT count(*) FROM rvbbit.ledger() WHERE recorded_at IS NOT NULL;
@@ -65,3 +75,40 @@ query I
 SELECT requests FROM rvbbit.spend();
 ----
 0
+
+# A file written with a naive UTC timestamp still opens, and the column is TIMESTAMPTZ.
+statement ok
+ATTACH '/tmp/rvbbit_old_ledger.duckdb' AS oldled;
+
+statement ok
+CREATE OR REPLACE TABLE oldled.ledger(
+    seq BIGINT, kind VARCHAR, model VARCHAR, endpoint VARCHAR,
+    prompt_tokens BIGINT, completion_tokens BIGINT, cost DOUBLE,
+    cache_hit BOOLEAN, latency_ms BIGINT, status INTEGER,
+    recorded_at TIMESTAMP);
+
+statement ok
+INSERT INTO oldled.ledger VALUES (
+    7, 'decision', 'old-model', 'https://example.test',
+    3, 4, 0.000000017, false, 5, 200, TIMESTAMP '2024-06-01 12:00:00');
+
+statement ok
+DETACH oldled;
+
+statement ok
+SET rvbbit_cache_path='/tmp/rvbbit_old_ledger.duckdb';
+
+query I
+SELECT model FROM rvbbit.ledger() WHERE seq = 7;
+----
+old-model
+
+query I
+SELECT typeof(recorded_at) FROM rvbbit.ledger() WHERE seq = 7;
+----
+TIMESTAMP WITH TIME ZONE
+
+query I
+SELECT cost FROM rvbbit.ledger() WHERE seq = 7;
+----
+0.000000017

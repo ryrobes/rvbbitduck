@@ -132,3 +132,93 @@ SELECT count(*) FROM (
 WHERE label IN ('x', 'y');
 ----
 16
+
+# Four aggregates over the same groups share one chat POST.
+statement ok
+SELECT rvbbit.http_log_reset();
+
+statement ok
+SELECT rvbbit.cache_purge();
+
+query II
+SELECT region, desk FROM (
+    SELECT region,
+           rvbbit.classify_collection(body, 'billing,shipping,other') AS desk,
+           rvbbit.summarize_collection(body) AS summary,
+           rvbbit.consensus(body) AS agreed,
+           len(rvbbit.collection_themes(body)) AS themes
+    FROM (VALUES
+        ('east', 'please refund this billing charge'),
+        ('east', 'another billing invoice problem'),
+        ('east', 'billing was charged twice'),
+        ('east', 'please refund the duplicate billing'),
+        ('east', 'invoice billing issue'),
+        ('west', 'where is the shipping package'),
+        ('west', 'shipping has not arrived'),
+        ('west', 'track the shipping box'),
+        ('west', 'package shipping delay'),
+        ('west', 'shipping label is missing')) v(region, body)
+    GROUP BY region
+) s
+WHERE summary IS NOT NULL AND agreed IS NOT NULL AND themes > 0
+ORDER BY region;
+----
+east	billing
+west	shipping
+
+query I
+SELECT rvbbit.max_post_batch() >= 8;
+----
+true
+
+# Repeating the same groups is a cache hit, so no new POST.
+statement ok
+SELECT rvbbit.http_log_reset();
+
+query II
+SELECT region, desk FROM (
+    SELECT region,
+           rvbbit.classify_collection(body, 'billing,shipping,other') AS desk,
+           rvbbit.summarize_collection(body) AS summary,
+           rvbbit.consensus(body) AS agreed,
+           len(rvbbit.collection_themes(body)) AS themes
+    FROM (VALUES
+        ('east', 'please refund this billing charge'),
+        ('east', 'another billing invoice problem'),
+        ('east', 'billing was charged twice'),
+        ('east', 'please refund the duplicate billing'),
+        ('east', 'invoice billing issue'),
+        ('west', 'where is the shipping package'),
+        ('west', 'shipping has not arrived'),
+        ('west', 'track the shipping box'),
+        ('west', 'package shipping delay'),
+        ('west', 'shipping label is missing')) v(region, body)
+    GROUP BY region
+) s
+WHERE summary IS NOT NULL AND agreed IS NOT NULL AND themes > 0
+ORDER BY region;
+----
+east	billing
+west	shipping
+
+query I
+SELECT rvbbit.max_post_batch();
+----
+0
+
+# Several aggregates, many groups, several threads.
+statement ok
+SET threads=4;
+
+query I
+SELECT count(*) FROM (
+    SELECT g
+    FROM (SELECT i % 32 AS g, 'note ' || i AS b FROM range(2000) t(i))
+    GROUP BY g
+    HAVING rvbbit.classify_collection(b, 'x,y') IN ('x', 'y')
+       AND rvbbit.summarize_collection(b) IS NOT NULL
+       AND rvbbit.consensus(b) IS NOT NULL
+       AND rvbbit.collection_themes(b) IS NOT NULL
+) s;
+----
+32

@@ -68,7 +68,9 @@ void RefusePlatform() {
 #if defined(__EMSCRIPTEN__)
 	throw InvalidInputException("rvbbit MCP is not available in this WASM build");
 #elif defined(_WIN32)
-	throw InvalidInputException("rvbbit MCP is not available on Windows in this build");
+	throw InvalidInputException(
+	    "rvbbit: MCP is not available on Windows in this build. stdio needs a POSIX process, and the MCP "
+	    "HTTP client is compiled only for POSIX. OpenRouter calls still use libcurl.");
 #endif
 }
 

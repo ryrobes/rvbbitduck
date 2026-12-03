@@ -41,7 +41,21 @@ The extension you `LOAD` is named `rvbbit`. Functions live in the `rvbbit` schem
 
 ## Install and build
 
-Pinned to DuckDB **2.0.1** (`v2.0.1`, `8d78114e90a53823803660bf821f6073ac87da8c`) via the official C++ extension template. `extension-ci-tools` is the `v2.0-cyanoptera` branch. HTTP is this extension's libcurl client: `vcpkg.json` pins `curl[ssl,http2]` at baseline `2026.06.24`, connections are reused, HTTP/2 is requested when the peer allows it, and httpfs is not required. CI links the system libcurl instead of compiling that pin.
+Pinned to DuckDB **2.0.1** (`v2.0.1`, `8d78114e90a53823803660bf821f6073ac87da8c`) via the official C++ extension template. `extension-ci-tools` is the `v2.0-cyanoptera` branch, which is the ref `duckdb/community-extensions` uses for 2.0.1. HTTP is this extension's libcurl client: `vcpkg.json` pins `curl[ssl,http2]` at baseline `2026.06.24` (`cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3`), connections are reused, HTTP/2 is requested when the peer allows it, and httpfs is not required. The Linux test workflow links the system libcurl. The community distribution workflow installs that vcpkg pin.
+
+### Community extension (not published yet)
+
+The descriptor draft is `community/description.yml`. It is not in `duckdb/community-extensions` until that submission is approved. After it is accepted, a DuckDB 2.0.1 build installs it with:
+
+```sql
+INSTALL rvbbit FROM community;
+LOAD rvbbit;
+SELECT rvbbit.version();
+```
+
+`SET rvbbit_transport = 'mock'` answers without `OPENROUTER_API_KEY`. A live call needs that variable or `CREATE SECRET (TYPE openrouter, KEY '...')`. WASM builds are not part of the draft. Windows builds OpenRouter HTTP; MCP on Windows raises and names the reason. The checklist is `community/SUBMITTING.md`.
+
+### Build from source
 
 ```sh
 git clone --recurse-submodules https://github.com/ryrobes/rvbbitduck.git
@@ -60,7 +74,7 @@ Binaries:
 GEN=ninja make test
 ```
 
-CI is `.github/workflows/ci.yml`. It builds DuckDB 2.0.1 and runs the SQLLogicTests. It does not call OpenRouter. `scripts/live_smoke.sh` exits immediately unless `OPENROUTER_API_KEY` is set, and the workflow fails if that variable is present so a secret cannot be spent by accident.
+CI is `.github/workflows/ci.yml` (Linux SQLLogicTests) and `.github/workflows/community_distribution.yml` (the community matrix: `linux_amd64`, `linux_arm64`, `osx_amd64`, `osx_arm64`, `windows_amd64`). Neither calls OpenRouter. `scripts/live_smoke.sh` exits immediately unless `OPENROUTER_API_KEY` is set, and the Linux workflow fails if that variable is present so a secret cannot be spent by accident.
 
 Load a built binary:
 

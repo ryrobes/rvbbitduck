@@ -30,12 +30,25 @@
 #include <thread>
 
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+// Apple's spawn.h writes char *const argv[restrict]. Clang rejects that qualifier in C++.
+#if defined(__APPLE__)
+#ifdef restrict
+#undef restrict
+#endif
+#define restrict
+#endif
 #include <spawn.h>
+#if defined(__APPLE__)
+#undef restrict
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #endif

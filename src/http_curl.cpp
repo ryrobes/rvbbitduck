@@ -10,6 +10,10 @@
 #include <thread>
 
 #if !defined(__EMSCRIPTEN__)
+// windows.h, pulled in by curl, defines min and max as macros.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <curl/curl.h>
 #endif
 

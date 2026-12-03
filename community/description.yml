@@ -1,6 +1,6 @@
 # Draft for duckdb/community-extensions/extensions/rvbbit/description.yml.
-# Do not open that PR until Ryan approves. Set repo.ref to the distribution-green SHA
-# before copying this file. See community/SUBMITTING.md.
+# Do not open that PR until Ryan approves. repo.ref is the distribution commit.
+# If that workflow is not green, replace ref before copying. See community/SUBMITTING.md.
 extension:
   name: rvbbit
   description: Semantic SQL for decisions, lazy decision trees, embeddings, and MCP tools
@@ -17,7 +17,7 @@ extension:
 
 repo:
   github: ryrobes/rvbbitduck
-  ref: REPLACE_WITH_GREEN_SHA
+  ref: 575c26179fa8b31c002a0b1e0e9b61f66086ae2d
 
 docs:
   hello_world: |

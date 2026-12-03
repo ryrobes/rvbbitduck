@@ -29,6 +29,11 @@ set(EXTENSION_SOURCES
     src/grammar.cpp
     src/rvbbit_extension.cpp)
 
+# Apple's spawn.h is not valid C++. The stdio MCP spawn lives in a C file.
+if(NOT WIN32 AND NOT EMSCRIPTEN)
+  list(APPEND EXTENSION_SOURCES src/stdio_spawn.c)
+endif()
+
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 

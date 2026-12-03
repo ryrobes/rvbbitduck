@@ -282,7 +282,7 @@ vector<string> JudgeAll(ClientContext &context, vector<Piece> pieces) {
 			idx_t parts = (texts.size() + kChunk - 1) / kChunk;
 			for (idx_t part = 0; part < parts; part++) {
 				auto start = part * kChunk;
-				auto end = std::min(texts.size(), start + kChunk);
+				auto end = std::min<idx_t>(texts.size(), start + kChunk);
 				vector<string> chunk(texts.begin() + static_cast<ptrdiff_t>(start),
 				                     texts.begin() + static_cast<ptrdiff_t>(end));
 				OperatorCall call;

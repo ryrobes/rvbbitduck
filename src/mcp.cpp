@@ -38,19 +38,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-// Apple's spawn.h writes char *const argv[restrict]. Clang rejects that qualifier in C++.
-#if defined(__APPLE__)
-#ifdef restrict
-#undef restrict
-#endif
-#define restrict
-#endif
-#include <spawn.h>
-#if defined(__APPLE__)
-#undef restrict
-#endif
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "stdio_spawn.h"
 #endif
 
 namespace duckdb {
@@ -589,18 +580,6 @@ void SpawnChild(Server &server) {
 		close(server.out_fd);
 		server.out_fd = -1;
 	}
-	int to_child[2] = {-1, -1};
-	int from_child[2] = {-1, -1};
-	if (pipe(to_child) != 0 || pipe(from_child) != 0) {
-		throw InvalidInputException("rvbbit: could not create pipes for the stdio MCP server");
-	}
-	posix_spawn_file_actions_t actions;
-	posix_spawn_file_actions_init(&actions);
-	posix_spawn_file_actions_adddup2(&actions, to_child[0], STDIN_FILENO);
-	posix_spawn_file_actions_adddup2(&actions, from_child[1], STDOUT_FILENO);
-	posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-	posix_spawn_file_actions_addclose(&actions, to_child[1]);
-	posix_spawn_file_actions_addclose(&actions, from_child[0]);
 	vector<string> storage;
 	storage.push_back(server.command);
 	storage.insert(storage.end(), server.args.begin(), server.args.end());
@@ -619,18 +598,15 @@ void SpawnChild(Server &server) {
 	}
 	envp.push_back(nullptr);
 	pid_t pid = -1;
-	auto rc = posix_spawn(&pid, server.command.c_str(), &actions, nullptr, argv.data(), envp.data());
-	posix_spawn_file_actions_destroy(&actions);
-	close(to_child[0]);
-	close(from_child[1]);
+	int to_child = -1;
+	int from_child = -1;
+	auto rc = rvbbit_spawn_pipes(server.command.c_str(), argv.data(), envp.data(), &pid, &to_child, &from_child);
 	if (rc != 0) {
-		close(to_child[1]);
-		close(from_child[0]);
 		throw InvalidInputException("rvbbit: could not spawn '" + server.command + "': " + strerror(rc));
 	}
 	server.pid = pid;
-	server.in_fd = to_child[1];
-	server.out_fd = from_child[0];
+	server.in_fd = to_child;
+	server.out_fd = from_child;
 	server.connected = false;
 	server.session_id.clear();
 	server.tools.clear();
@@ -927,6 +903,11 @@ Json HttpExchange(Server &server, ClientContext &context, const string &payload,
 	return ParseRpcBody(reply.body, "");
 }
 
+#endif
+
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+Server::~Server() {
+}
 #endif
 
 string NextId() {

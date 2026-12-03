@@ -180,7 +180,7 @@ vector<vector<double>> EmbedTexts(ClientContext &context, const vector<string> &
 	}
 	constexpr idx_t kBatch = 64;
 	for (idx_t start = 0; start < missing.size(); start += kBatch) {
-		auto end = std::min(missing.size(), start + kBatch);
+		auto end = std::min<idx_t>(missing.size(), start + kBatch);
 		Json input = Json::Array();
 		for (idx_t i = start; i < end; i++) {
 			input.arr.push_back(Json::String(missing[i]));
@@ -304,7 +304,7 @@ void SimilarityFunction(DataChunk &args, ExpressionState &state, Vector &result)
 		if (found != position.end()) {
 			return found->second;
 		}
-		auto index = texts.size();
+		auto index = static_cast<idx_t>(texts.size());
 		texts.push_back(text);
 		position[text] = index;
 		return index;

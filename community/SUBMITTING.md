@@ -31,8 +31,8 @@ Checked against `duckdb/community-extensions` `main` in December 2026:
 
 ## Before opening the community-extensions PR
 
-1. Wait until `.github/workflows/community_distribution.yml` is green for every claimed platform on `575c26179fa8b31c002a0b1e0e9b61f66086ae2d`. That SHA is `repo.ref`.
-2. If a later commit is the one that went green, put that SHA in `repo.ref` instead.
+1. `repo.ref` must be a commit whose community distribution run is green on every claimed platform. `575c26179fa8b31c002a0b1e0e9b61f66086ae2d` and `3fecc6c94a15de83bcd557159ba19e5b589dcbb6` are not that commit: macOS, Windows, and the Linux test phase failed there.
+2. After the next distribution run is green, put that SHA in `repo.ref`. A commit that only changes `community/` does not start a new distribution build.
 3. Copy `community/description.yml` to `extensions/rvbbit/description.yml` in a fork of `duckdb/community-extensions`. The directory name must be `rvbbit`.
 4. Do not change `repo.ref` to a commit that has not passed the distribution workflow.
 5. The PR should contain only that descriptor unless DuckDB's review asks for something else.

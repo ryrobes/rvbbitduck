@@ -1,6 +1,7 @@
 # Draft for duckdb/community-extensions/extensions/rvbbit/description.yml.
-# Do not open that PR until Ryan approves. repo.ref is the distribution commit.
-# If that workflow is not green, replace ref before copying. See community/SUBMITTING.md.
+# Do not open that PR until Ryan approves.
+# repo.ref below is NOT a green distribution commit yet. Replace it with the SHA
+# whose community distribution run passed every claimed platform. See community/SUBMITTING.md.
 extension:
   name: rvbbit
   description: Semantic SQL for decisions, lazy decision trees, embeddings, and MCP tools

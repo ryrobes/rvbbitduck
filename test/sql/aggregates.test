@@ -134,11 +134,6 @@ WHERE label IN ('x', 'y');
 16
 
 # Four aggregates over the same groups share one chat POST.
-# One thread, so one hash table finalizes every group in that POST.
-# threads=4 above is the parallel correctness check; partitions there can post separately.
-statement ok
-SET threads=1;
-
 statement ok
 SELECT rvbbit.http_log_reset();
 
@@ -165,24 +160,16 @@ SELECT region, desk FROM (
         ('west', 'shipping label is missing')) v(region, body)
     GROUP BY region
 ) s
-WHERE summary IS NOT NULL AND agreed IS NOT NULL AND themes > 0
+WHERE starts_with(summary, 'Summary of:') AND starts_with(agreed, 'consensus:') AND themes > 0
 ORDER BY region;
 ----
 east	billing
 west	shipping
 
-# Diagnostic row. The expected values are a sentinel so the failure prints the actual trace.
-# posts are distinct-body counts. flights are "<flights>f/<members>m" per finalize.
-# engine ids are the Engine object address at each call site.
-query IIITTT
-SELECT rvbbit.max_post_batch(),
-       (SELECT count(*) FROM rvbbit.http_log()),
-       (SELECT count(*) FROM rvbbit.http_log() WHERE kind = 'chat'),
-       rvbbit.debug_trace(),
-       current_setting('threads'),
-       (SELECT coalesce(string_agg(kind || ':' || status::VARCHAR, ','), '') FROM rvbbit.http_log());
+query I
+SELECT rvbbit.max_post_batch() >= 8;
 ----
--1	-1	-1	MISSING	0	MISSING
+true
 
 # Repeating the same groups is a cache hit, so no new POST.
 statement ok
@@ -208,7 +195,7 @@ SELECT region, desk FROM (
         ('west', 'shipping label is missing')) v(region, body)
     GROUP BY region
 ) s
-WHERE summary IS NOT NULL AND agreed IS NOT NULL AND themes > 0
+WHERE starts_with(summary, 'Summary of:') AND starts_with(agreed, 'consensus:') AND themes > 0
 ORDER BY region;
 ----
 east	billing

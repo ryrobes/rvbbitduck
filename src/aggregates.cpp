@@ -1,5 +1,4 @@
 #include "engine.hpp"
-#include "diag.h"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/aggregate_function.hpp"
@@ -376,7 +375,6 @@ void FinishFlights(ClientContext &context, const vector<shared_ptr<Flight>> &lea
 			piece.categories = snap.categories;
 			pieces.push_back(std::move(piece));
 		}
-		rvbbit_diag_flight(static_cast<int>(leaders.size()), static_cast<int>(snaps.size()));
 		auto answers = JudgeAll(context, std::move(pieces));
 		unordered_map<Flight *, unordered_map<CollectionData *, string>> by_flight;
 		for (idx_t i = 0; i < answers.size(); i++) {
@@ -447,11 +445,7 @@ vector<string> AnswersFor(ClientContext &context, const shared_ptr<QueryEpoch> &
                           const vector<CollectionData *> &groups) {
 	// DuckDB finalizes one group at a time. The first call claims every group in the
 	// statement so the chat POST covers every aggregate and every region together.
-	auto leaders = ClaimFlights(epoch);
-	if (leaders.empty()) {
-		rvbbit_diag_flight(0, 0);
-	}
-	FinishFlights(context, leaders);
+	FinishFlights(context, ClaimFlights(epoch));
 	for (auto *group : groups) {
 		if (group && group->flight) {
 			WaitFlight(*group->flight);
@@ -506,15 +500,24 @@ void FinalizeText(Vector &state, AggregateFinalizeInputData &input, Vector &resu
 	}
 }
 
-// Distinct function pointers. DuckDB treats aggregates as equal when their callbacks match,
-// so two unary aggregates that share FinalizeText would be computed once.
+// DuckDB treats two aggregates as the same function when every callback address matches.
+// It does not compare the function name. MSVC /OPT:ICF folds identical function bodies
+// onto one address, which merged summarize_collection and consensus (both VARCHAR -> VARCHAR)
+// and dropped one POST. Each finalizer touches its own volatile so the machine code differs.
+static volatile int finalize_classify_keep;
+static volatile int finalize_summary_keep;
+static volatile int finalize_consensus_keep;
+
 void FinalizeClassify(Vector &state, AggregateFinalizeInputData &input, Vector &result, idx_t count, idx_t offset) {
+	finalize_classify_keep = finalize_classify_keep + 1;
 	FinalizeText(state, input, result, count, offset);
 }
 void FinalizeSummary(Vector &state, AggregateFinalizeInputData &input, Vector &result, idx_t count, idx_t offset) {
+	finalize_summary_keep = finalize_summary_keep + 1;
 	FinalizeText(state, input, result, count, offset);
 }
 void FinalizeConsensus(Vector &state, AggregateFinalizeInputData &input, Vector &result, idx_t count, idx_t offset) {
+	finalize_consensus_keep = finalize_consensus_keep + 1;
 	FinalizeText(state, input, result, count, offset);
 }
 

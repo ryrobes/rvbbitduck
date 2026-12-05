@@ -186,11 +186,34 @@ It is not enough, without replacing a core expression rule, to drop a new infix 
 | Embeddings | `embed`, `similarity`, `nearest_label`, `embed_index`, `knn_text`, `topics`, `dedupe_groups`, `diff` |
 | Vision and rank | `image_part`, `box_question`, `locate`, `truth_rank` |
 | Ledger | `ledger`, `spend`, `ledger_reset` |
+| Cost | `explain_cost` |
 | Operator DDL | `create_operator`, `set_operator_retry`, `set_operator_wards`, `set_operator_takes`, `operators` |
 | Session | `version`, `key_source`, `secret_configured`, `grammar_registered`, `cache_purge`, `cache_clear_memory`, `cache_stats`, `http_log`, `http_log_reset`, `max_post_batch`, `mock_reset`, `mock_fail_next`, `mock_noul` |
 | MCP | `mcp_attach`, `mcp_detach`, `mcp_probe`, `mcp_servers`, `mcp_tools`, `mcp_resources`, `mcp_calls`, `mcp_call`, `mcp_text`, `mcp_rows`, `mcp_wrap`, `mcp_unwrap`, `mcp_args`, `mcp_is_error` |
 
-`MEANS`, `ABOUT`, `NEAR`, `ABOVE`, `SUPPORTS`, `CONTRADICTS`, `IMPLIES`, `SEMANTIC CASE`, `DECIDE`, `CREATE DECISION TREE`, `FROM MCP`, and `CALL MCP` are the grammar forms. Turn them on with `SET active_grammar_extensions = ['rvbbit']`.
+`MEANS`, `ABOUT`, `NEAR`, `ABOVE`, `SUPPORTS`, `CONTRADICTS`, `IMPLIES`, `SEMANTIC CASE`, `DECIDE`, `CREATE DECISION TREE`, `FROM MCP`, `CALL MCP`, `ESTIMATE`, and `EXPLAIN RVBBIT` are the grammar forms. Turn them on with `SET active_grammar_extensions = ['rvbbit']`.
+
+## Estimating cost
+
+`rvbbit.explain_cost(sql)` plans a statement and estimates how many model and MCP calls it will make, plus tokens, cost, and latency when the ledger has seen that model before. It does not run the statement. Constant arguments probe the same cache key the call would use. `ESTIMATE <query>` and `EXPLAIN RVBBIT <query>` desugar to that function when the rvbbit grammar is on. Plain `EXPLAIN` is still DuckDB's explain.
+
+```sql
+SELECT function, model, est_rows, est_calls, est_cost_usd, confidence, notes
+FROM rvbbit.explain_cost($$
+  SELECT rvbbit.truth(body, 'the customer wants to cancel') FROM tickets LIMIT 100
+$$);
+```
+
+The numbers are rough, and they lean on real prior calls when those exist:
+
+- Column text length is unknown. The estimate does not sample the table. `characters / 4` is only a fallback for constant text, and only when the ledger has no token average.
+- `est_rows` is DuckDB's cardinality after optimization. A bad cardinality is a bad call count. A `LIMIT` above a volatile projection is applied here, because DuckDB often will not push that limit through the function.
+- A model that comes from a column is priced as the session default (`rvbbit_decision_model`, `rvbbit_chat_model`, `rvbbit_embed_model`, `rvbbit_vision_model`). The estimate cannot see which model a later row will pick.
+- Retries are not included. `clean_year`, a blocking ward, and a 429 are counted as the first attempt.
+- A decision tree is expanded. A cached judgment follows that branch. With no cached judgment the branch probability is 0.5.
+- Aggregates (`classify_collection` and the others) are counted by group and by batch of 12, not by input row. Distinct texts are assumed equal to the row count and capped at 48.
+- MCP is an invocation count. Token price and latency are left empty. `mcp_rows` is not called while estimating.
+- Cost and latency are NULL when the ledger has no priced call for that model. The estimate does not invent a price.
 
 ## Settings
 

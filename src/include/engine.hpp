@@ -199,6 +199,42 @@ vector<LedgerRow> LedgerSnapshot(ClientContext &context);
 SpendSummary SpendSnapshot(ClientContext &context);
 void LedgerReset(ClientContext &context);
 
+//! True while explain_cost is planning the inner statement. Bind hooks must not call out.
+bool ExplainCostActive();
+
+//! One argument of a planned rvbbit call, as explain_cost saw it.
+struct ExplainArg {
+	bool constant = false;
+	bool column = false;
+	LogicalType type = LogicalType::SQLNULL;
+	Value value;
+	string preview;
+};
+
+//! Per-row shape of one planned call, before ledger hit-rate and cardinality.
+struct ExplainProbe {
+	string model;
+	string kind;
+	//! Cache key was built the same way runtime builds it.
+	bool exact = false;
+	bool cached = false;
+	//! Model invocations per input row if nothing is cached. A tree may be fractional.
+	double invocations = 1;
+	//! Characters of constant prompt text per row, before the hit rate.
+	double prompt_chars = 0;
+	bool assumed_half = false;
+	string note;
+};
+
+ExplainProbe ProbeDecisionFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args);
+ExplainProbe ProbeTreeFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args);
+ExplainProbe ProbeOperatorFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args);
+ExplainProbe ProbePromptFunction(ClientContext &context, const vector<ExplainArg> &args);
+ExplainProbe ProbeEmbedFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args);
+//! Unique texts, probed with the embed cache key. invocations is the miss count when every text is constant.
+ExplainProbe ProbeEmbedTexts(ClientContext &context, const vector<string> &texts, const string &mode,
+                             const string &model_override);
+
 void MockReset();
 void MockFailNext(int32_t count, int32_t status, string body = "");
 void MockNoul(string state_substr, string instruction_substr, double score);

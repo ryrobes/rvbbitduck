@@ -346,14 +346,32 @@ CALL MCP gh.write_note(text := 'one') WITH IDEMPOTENCY 'idem-9';
 
 A join on the result is a normal join. The arguments themselves are bound once, so `LATERAL MCP srv.tool(arg := other.col)` is rejected. Typed macros from `rvbbit.mcp_wrap` are ordinary SQL and do not need the grammar.
 
+## Estimating a query
+
+`ESTIMATE <query>` and `EXPLAIN RVBBIT <query>` both become `SELECT * FROM rvbbit.explain_cost(<sql of the query>)`. `EXPLAIN RVBBIT` is tried before DuckDB's own `EXPLAIN`, so `EXPLAIN SELECT ...` still explains the plan. With the grammar off, `ESTIMATE` is a parser error.
+
+```sql
+SET active_grammar_extensions = ['rvbbit'];
+
+ESTIMATE
+SELECT rvbbit.truth(body, 'the customer wants to cancel')
+FROM tickets
+LIMIT 100;
+
+EXPLAIN RVBBIT
+SELECT rvbbit.means(body, 'wants to cancel') FROM tickets;
+```
+
+The table is the same one `rvbbit.explain_cost` returns. Limits, filters, aggregates, and trees are described in [FUNCTIONS.md](FUNCTIONS.md#cost-estimate).
+
 ## What the grammar API allowed
 
 DuckDB 2.0.1's `GrammarExtension` is opt-in (`active_grammar_extensions`) and C++ only. The changes that worked here:
 
-- `AddChoice` on `UnreservedKeyword`, so `SEMANTIC`, `ABOVE`, `DECISION`, `TREE`, `DECIDE`, `MCP`, and `IDEMPOTENCY` tokenize as keywords only while the extension is active.
+- `AddChoice` on `UnreservedKeyword`, so `SEMANTIC`, `ABOVE`, `DECISION`, `TREE`, `DECIDE`, `MCP`, `IDEMPOTENCY`, `ESTIMATE`, and `RVBBIT` tokenize as keywords only while the extension is active.
 - `AddRule` plus a transform that returns a normal `FunctionExpression`, `ComparisonExpression`, or `SelectStatement`.
 - `PrependChoice` on `SingleExpression` for `MEANS` / `ABOUT`, `SEMANTIC CASE`, and `DECIDE name FOR state`.
-- `PrependChoice` on `Statement` for `CREATE DECISION TREE` and `CALL MCP`.
+- `PrependChoice` on `Statement` for `CREATE DECISION TREE`, `CALL MCP`, `ESTIMATE`, and `EXPLAIN RVBBIT` (before core `ExplainStatement`).
 - `PrependChoice` on `InnerTableRef` for `FROM MCP`.
 
 `MEANS`, `ABOUT`, and `NEAR` are not keywords. The expression is `atom identifier string-literal`, and the transform accepts `means`, `about`, `near`, `supports`, `contradicts`, and `implies`. That keeps `rvbbit.means(...)` working, because the function-name rule still wants an identifier. The left side has to be a column, literal, function call, parenthesized expression, struct, or `CASE`. `lower(body) MEANS 'x'` works. `a || b MEANS 'x'` does not; parenthesize the left side. `SUPPORTS`, `CONTRADICTS`, and `IMPLIES` use the same shape. `ABOVE` applies to `MEANS`, `ABOUT`, and `NEAR`.

@@ -27,6 +27,7 @@ set(EXTENSION_SOURCES
     src/aggregates.cpp
     src/embeddings.cpp
     src/grammar.cpp
+    src/explain_cost.cpp
     src/rvbbit_extension.cpp)
 
 # Apple's spawn.h is not valid C++. The stdio MCP spawn lives in a C file.

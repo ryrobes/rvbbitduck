@@ -1,0 +1,238 @@
+# name: test/sql/explain_cost.test
+# description: explain_cost estimates model calls from the plan and the ledger
+# group: [sql]
+
+require rvbbit
+
+statement ok
+SET rvbbit_transport='mock';
+
+statement ok
+SET rvbbit_ignore_env=true;
+
+statement ok
+SELECT rvbbit.cache_purge();
+
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+# Grammar off: the sugar is not a statement. The function still plans.
+statement error
+ESTIMATE SELECT 1;
+----
+Parser Error
+
+statement error
+EXPLAIN RVBBIT SELECT 1;
+----
+Error
+
+# Plain EXPLAIN still returns a plan.
+statement ok
+SET explain_output='physical_only';
+
+query TT
+EXPLAIN SELECT 1;
+----
+physical_plan	<REGEX>:[\s\S]*Dummy Scan[\s\S]*
+
+# Nothing to price. The inner query is not executed.
+query III
+SELECT node_type, est_calls, notes FROM rvbbit.explain_cost('SELECT 1');
+----
+TOTAL	0.0	no rvbbit model or MCP calls
+
+query I
+SELECT count(*) FROM rvbbit.ledger();
+----
+0
+
+query I
+SELECT count(*) FROM rvbbit.http_log();
+----
+0
+
+# Empty ledger: one constant decision, chars/4, no invented price.
+query IIIIIIIII
+SELECT function, model, arg_source, cast(est_rows AS INTEGER), cast(est_calls AS INTEGER),
+       cast(est_prompt_tokens AS INTEGER), est_cost_usd IS NULL, est_latency_ms IS NULL, confidence
+FROM rvbbit.explain_cost($$SELECT rvbbit.truth('please cancel', 'wants to cancel')$$)
+WHERE function = 'truth';
+----
+truth	typesafe/jev-1.13	constant	1	1	7	true	true	medium
+
+query I
+SELECT count(*) FROM rvbbit.ledger();
+----
+0
+
+query I
+SELECT contains(notes, 'no ledger rows for this model')
+FROM rvbbit.explain_cost($$SELECT rvbbit.truth('please cancel', 'wants to cancel')$$)
+WHERE function = 'truth';
+----
+true
+
+# Seed a miss and a hit, then a different constant is still a cache miss priced from the ledger.
+statement ok
+SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel');
+
+statement ok
+SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel');
+
+query IIIII
+SELECT cast(round(est_cost_usd * 1000000000) AS INTEGER), cast(est_prompt_tokens AS INTEGER),
+       cast(est_completion_tokens AS INTEGER), est_latency_ms IS NOT NULL, contains(notes, 'cache key miss')
+FROM rvbbit.explain_cost($$SELECT rvbbit.truth('thanks for the help', 'the customer wants to cancel')$$)
+WHERE function = 'truth';
+----
+17	1	1	true	true
+
+# The same constant is a cache hit: zero calls, and the ledger does not grow.
+query IIIII
+SELECT cast(est_calls AS INTEGER), cast(cache_hit_rate AS INTEGER), cast(est_cost_usd AS INTEGER), confidence,
+       contains(notes, 'cache key hit')
+FROM rvbbit.explain_cost($$SELECT rvbbit.truth('please cancel the appointment', 'the customer wants to cancel')$$)
+WHERE function = 'truth';
+----
+0	1	0	high	true
+
+query I
+SELECT count(*) FROM rvbbit.ledger();
+----
+2
+
+query I
+SELECT count(*) FROM rvbbit.http_log();
+----
+1
+
+# Column arguments use the ledger hit rate (1 hit, 1 miss) and the child cardinality.
+statement ok
+CREATE TABLE tickets AS SELECT i::VARCHAR AS body FROM range(10) t(i);
+
+query IIIII
+SELECT arg_source, cast(est_rows AS INTEGER), cast(est_calls AS INTEGER),
+       cast(round(est_cost_usd * 1000000000) AS INTEGER), confidence
+FROM rvbbit.explain_cost($$SELECT rvbbit.truth(body, 'the customer wants to cancel') FROM tickets$$)
+WHERE function = 'truth';
+----
+column,constant	10	5	85	medium
+
+# A bare LIMIT sits under the projection, so the projection cardinality is already 4.
+# OFFSET keeps the LIMIT above the volatile projection; the function still sees offset+limit rows.
+query I
+SELECT cast(est_rows AS INTEGER)
+FROM rvbbit.explain_cost($$SELECT rvbbit.truth(body, 'cancel') FROM tickets LIMIT 4$$)
+WHERE function = 'truth';
+----
+4
+
+query II
+SELECT cast(est_rows AS INTEGER), contains(notes, 'LIMIT 4 applied above volatile projection')
+FROM rvbbit.explain_cost($$SELECT rvbbit.truth(body, 'cancel') FROM tickets LIMIT 4 OFFSET 1$$)
+WHERE function = 'truth';
+----
+5	true
+
+query I
+SELECT cast(est_rows AS INTEGER)
+FROM rvbbit.explain_cost($$SELECT * FROM tickets WHERE rvbbit.truth(body, 'cancel')$$)
+WHERE function = 'truth';
+----
+10
+
+# Aggregate: 20 texts, one group. Two batches of 12, then one reduce of those two. Not 20 calls.
+query IIII
+SELECT node_type, cast(est_rows AS INTEGER), cast(est_calls AS INTEGER),
+       contains(notes, 'aggregate estimated by group and batch count')
+FROM rvbbit.explain_cost($$SELECT rvbbit.summarize_collection(i::VARCHAR) FROM range(20) t(i)$$)
+WHERE function = 'summarize_collection';
+----
+AGGREGATE	1	3	true
+
+# Tree: one branch under the root, so the expected walk is 1.5 decisions at probability 0.5.
+query III
+SELECT cast(round(est_calls * 10) AS INTEGER), contains(notes, 'tree branches assumed 0.5'), confidence
+FROM rvbbit.explain_cost($$
+  SELECT rvbbit.decision_tree(
+    'thanks for the help today',
+    rvbbit.branch('the customer wants to cancel',
+      rvbbit.branch('billing is the concern', rvbbit.leaf('finance'), rvbbit.leaf('other')),
+      rvbbit.leaf('routine')))
+$$)
+WHERE function = 'decision_tree';
+----
+15	true	low
+
+# Running the tree caches the path. Estimating it again does not add ledger rows.
+statement ok
+SELECT rvbbit.decision_tree(
+  'thanks for the help today',
+  rvbbit.branch('the customer wants to cancel',
+    rvbbit.branch('billing is the concern', rvbbit.leaf('finance'), rvbbit.leaf('other')),
+    rvbbit.leaf('routine')));
+
+query I
+SELECT count(*) FROM rvbbit.ledger() WHERE kind = 'decision' AND NOT cache_hit;
+----
+2
+
+query I
+SELECT cast(est_calls AS INTEGER) = 0 OR contains(notes, 'cache key hit')
+FROM rvbbit.explain_cost($$
+  SELECT rvbbit.decision_tree(
+    'thanks for the help today',
+    rvbbit.branch('the customer wants to cancel',
+      rvbbit.branch('billing is the concern', rvbbit.leaf('finance'), rvbbit.leaf('other')),
+      rvbbit.leaf('routine')))
+$$)
+WHERE function = 'decision_tree';
+----
+true
+
+query I
+SELECT count(*) FROM rvbbit.ledger() WHERE kind = 'decision' AND NOT cache_hit;
+----
+2
+
+# explain_cost of explain_cost is rejected.
+statement error
+SELECT * FROM rvbbit.explain_cost('SELECT * FROM rvbbit.explain_cost(''SELECT 1'')');
+----
+explain_cost
+
+# Grammar on: both spellings desugar to the same function, and plain EXPLAIN still works.
+statement ok
+SET active_grammar_extensions = ['rvbbit'];
+
+query TTTTTTTTTTTTTT
+ESTIMATE SELECT rvbbit.version();
+----
+TOTAL	NULL	NULL	NULL	NULL	0.0	NULL	0.0	0.0	0.0	0.0	0.0	high	no rvbbit model or MCP calls
+
+query TTTTTTTTTTTTTT
+EXPLAIN RVBBIT SELECT rvbbit.version();
+----
+TOTAL	NULL	NULL	NULL	NULL	0.0	NULL	0.0	0.0	0.0	0.0	0.0	high	no rvbbit model or MCP calls
+
+query TT
+EXPLAIN SELECT 42;
+----
+physical_plan	<REGEX>:[\s\S]*Dummy Scan[\s\S]*
+
+# TOTAL is the last row and sums the calls.
+query II
+SELECT node_type, cast(est_calls AS INTEGER) FROM (
+  SELECT node_type, est_calls, row_number() OVER () AS n
+  FROM rvbbit.explain_cost($$SELECT rvbbit.truth('please cancel', 'wants to cancel')$$)
+) t
+WHERE n = (SELECT max(n) FROM (
+  SELECT row_number() OVER () AS n
+  FROM rvbbit.explain_cost($$SELECT rvbbit.truth('please cancel', 'wants to cancel')$$)
+));
+----
+TOTAL	1

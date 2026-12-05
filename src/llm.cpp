@@ -349,5 +349,57 @@ void RegisterLlmFunctions(ExtensionLoader &loader) {
 	    LogicalType::VARCHAR, PromptFunction));
 }
 
+ExplainProbe ProbePromptFunction(ClientContext &context, const vector<ExplainArg> &args) {
+	ExplainProbe probe;
+	probe.kind = "chat";
+	probe.invocations = 1;
+	try {
+		string model;
+		if (args.size() > 2 && !args[2].constant) {
+			probe.note = "runtime model comes from a column";
+		} else if (args.size() > 2 && args[2].constant && !args[2].value.IsNull() &&
+		           args[2].value.type().id() == LogicalTypeId::VARCHAR) {
+			model = Trim(StringValue::Get(args[2].value));
+		}
+		string text;
+		string instruction;
+		bool exact = args.size() > 1 && args[0].constant && args[1].constant && !args[0].value.IsNull() &&
+		             !args[1].value.IsNull() && args[0].value.type().id() == LogicalTypeId::VARCHAR &&
+		             args[1].value.type().id() == LogicalTypeId::VARCHAR;
+		if (exact) {
+			text = StringValue::Get(args[0].value);
+			instruction = StringValue::Get(args[1].value);
+			exact = !Trim(text).empty();
+		}
+		auto target = ResolveRole(context, "chat", model);
+		probe.model = target.model_id;
+		if (!exact) {
+			double chars = 0;
+			if (args.size() > 0 && args[0].constant && !args[0].value.IsNull() &&
+			    args[0].value.type().id() == LogicalTypeId::VARCHAR) {
+				chars += static_cast<double>(StringValue::Get(args[0].value).size());
+			}
+			if (args.size() > 1 && args[1].constant && !args[1].value.IsNull() &&
+			    args[1].value.type().id() == LogicalTypeId::VARCHAR) {
+				chars += static_cast<double>(StringValue::Get(args[1].value).size());
+			}
+			probe.prompt_chars = chars;
+			return probe;
+		}
+		string system = "You follow the instruction exactly. Return only the requested answer, with no preamble.";
+		string user = "INSTRUCTION: " + instruction + "\n\nTEXT: " + text;
+		auto body = ChatBody(target.model_id, system, user, 800, LoadSettings(context).reasoning, target.api != "openai");
+		string payload;
+		probe.exact = true;
+		probe.cached = CacheGet(context, ChatCacheKey(target, body), payload);
+		probe.prompt_chars = static_cast<double>(system.size() + user.size());
+		probe.note = probe.cached ? "cache key hit" : (probe.note.empty() ? "cache key miss" : probe.note + "; cache key miss");
+	} catch (const std::exception &ex) {
+		probe.exact = false;
+		probe.note = ex.what();
+	}
+	return probe;
+}
+
 } // namespace rvbbit
 } // namespace duckdb

@@ -1885,5 +1885,460 @@ void RegisterDecisionFunctions(ExtensionLoader &loader) {
 	    LogicalType::VARCHAR, TruthRankFunction));
 }
 
+namespace {
+
+void AddNote(string &note, const string &extra) {
+	if (extra.empty()) {
+		return;
+	}
+	if (!note.empty()) {
+		note += "; ";
+	}
+	note += extra;
+}
+
+bool ArgText(const ExplainArg &arg, string &out) {
+	if (!arg.constant || arg.value.IsNull() || arg.value.type().id() != LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	out = StringValue::Get(arg.value);
+	return true;
+}
+
+bool ArgList(const ExplainArg &arg, vector<string> &out) {
+	if (!arg.constant || arg.value.IsNull() || arg.value.type().id() != LogicalTypeId::LIST) {
+		return false;
+	}
+	out.clear();
+	for (auto &child : ListValue::GetChildren(arg.value)) {
+		if (child.IsNull() || child.type().id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
+		out.push_back(StringValue::Get(child));
+	}
+	return true;
+}
+
+string ModelOverride(const vector<ExplainArg> &args, idx_t index, string &note) {
+	if (index >= args.size()) {
+		return "";
+	}
+	auto &arg = args[index];
+	if (!arg.constant) {
+		AddNote(note, "runtime model comes from a column");
+		return "";
+	}
+	if (arg.value.IsNull() || arg.value.type().id() != LogicalTypeId::VARCHAR) {
+		return "";
+	}
+	return Trim(StringValue::Get(arg.value));
+}
+
+double ConstantChars(const vector<ExplainArg> &args) {
+	double chars = 0;
+	for (auto &arg : args) {
+		string text;
+		if (ArgText(arg, text)) {
+			chars += static_cast<double>(text.size());
+		}
+	}
+	return chars;
+}
+
+ExplainProbe ProbeBuilt(ClientContext &context, const string &role, const string &model_override, const string &body,
+                        double chars, bool exact, const string &extra_note) {
+	ExplainProbe probe;
+	probe.kind = "decision";
+	probe.invocations = 1;
+	probe.prompt_chars = chars;
+	probe.exact = exact;
+	auto target = ResolveRole(context, role, model_override);
+	probe.model = target.model_id;
+	if (exact) {
+		string payload;
+		probe.cached = CacheGet(context, DecisionCacheKey(target, body), payload);
+		probe.note = probe.cached ? "cache key hit" : "cache key miss";
+	}
+	AddNote(probe.note, extra_note);
+	return probe;
+}
+
+struct NodeExpect {
+	double calls = 0;
+	double chars = 0;
+};
+
+NodeExpect ExpectedNodes(const Json &node, int steps_left) {
+	if (steps_left <= 0 || !node.IsObject()) {
+		return {};
+	}
+	auto kind = node.Find("kind");
+	if (!kind || !kind->IsString() || kind->str == "leaf") {
+		return {};
+	}
+	NodeExpect here;
+	here.calls = 1;
+	if (auto question = node.Find("question"); question && question->IsString()) {
+		here.chars = static_cast<double>(question->str.size());
+	}
+	if (kind->str == "branch") {
+		auto yes = node.Find("yes");
+		auto no = node.Find("no");
+		auto yes_cost = yes ? ExpectedNodes(*yes, steps_left - 1) : NodeExpect {};
+		auto no_cost = no ? ExpectedNodes(*no, steps_left - 1) : NodeExpect {};
+		here.calls += 0.5 * yes_cost.calls + 0.5 * no_cost.calls;
+		here.chars += 0.5 * yes_cost.chars + 0.5 * no_cost.chars;
+		return here;
+	}
+	if (kind->str == "choice") {
+		auto routes = node.Find("routes");
+		if (!routes || !routes->IsObject() || routes->obj.empty()) {
+			return here;
+		}
+		double width = static_cast<double>(routes->obj.size());
+		for (auto &route : routes->obj) {
+			auto child = ExpectedNodes(route.second, steps_left - 1);
+			here.calls += child.calls / width;
+			here.chars += child.chars / width;
+		}
+	}
+	return here;
+}
+
+NodeExpect WalkCached(ClientContext &context, Cursor &cursor, const ResolvedTarget &target, bool &assumed) {
+	if (!FillRequest(cursor, target.model_id)) {
+		return {};
+	}
+	string payload;
+	if (CacheGet(context, DecisionCacheKey(target, cursor.pending_body), payload)) {
+		auto status_before = cursor.status;
+		auto location_before = cursor.location;
+		Advance(cursor, payload);
+		if (cursor.status == "running" && cursor.location != location_before) {
+			return WalkCached(context, cursor, target, assumed);
+		}
+		if (cursor.status == "complete") {
+			return {};
+		}
+		cursor.status = status_before;
+	}
+	assumed = true;
+	auto left = cursor.max_steps - static_cast<int32_t>(cursor.path.arr.size());
+	return ExpectedNodes(cursor.node, left);
+}
+
+ExplainProbe CostTree(ClientContext &context, const Json &tree, bool state_known, const string &state,
+                      const string &model_override, int32_t max_steps, double scale, const string &scale_note) {
+	ExplainProbe probe;
+	probe.kind = "decision";
+	auto target = ResolveRole(context, "decision", model_override);
+	probe.model = target.model_id;
+	if (!state_known) {
+		auto expected = ExpectedNodes(tree, max_steps);
+		probe.invocations = expected.calls * scale;
+		probe.prompt_chars = expected.chars * scale;
+		probe.assumed_half = expected.calls > 0;
+		if (probe.assumed_half) {
+			probe.note = "tree branches assumed 0.5";
+		}
+		AddNote(probe.note, scale_note);
+		return probe;
+	}
+	bool assumed = false;
+	NodeExpect total;
+	for (double n = 0; n < scale; n += 1) {
+		Cursor cursor;
+		cursor.active = true;
+		cursor.max_steps = max_steps;
+		cursor.node = tree;
+		cursor.evidence = EncodeState(state);
+		auto walked = WalkCached(context, cursor, target, assumed);
+		total.calls += walked.calls;
+		total.chars += walked.chars;
+	}
+	probe.exact = true;
+	probe.invocations = total.calls;
+	probe.prompt_chars = total.chars;
+	probe.cached = total.calls == 0;
+	probe.assumed_half = assumed;
+	if (probe.cached) {
+		probe.note = "cache key hit";
+	} else if (!assumed) {
+		probe.note = "cache key miss";
+	}
+	if (assumed) {
+		AddNote(probe.note, "tree branches assumed 0.5");
+	}
+	AddNote(probe.note, scale_note);
+	return probe;
+}
+
+} // namespace
+
+ExplainProbe ProbeDecisionFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args) {
+	ExplainProbe probe;
+	probe.kind = "decision";
+	probe.invocations = 1;
+	probe.prompt_chars = ConstantChars(args);
+	string note;
+	try {
+		if (function == "truth" || function == "truth_score") {
+			auto model = ModelOverride(args, function == "truth" ? 3 : 2, note);
+			string state;
+			string predicate;
+			bool exact = !args.empty() && ArgText(args[0], state) && args.size() > 1 && ArgText(args[1], predicate);
+			if (!exact) {
+				auto target = ResolveRole(context, "decision", model);
+				probe.model = target.model_id;
+				probe.note = note;
+				return probe;
+			}
+			auto target = ResolveRole(context, "decision", model);
+			auto body = DecisionBody(EncodeState(state), TruthQuestions(predicate), target.model_id);
+			probe = ProbeBuilt(context, "decision", model, body, static_cast<double>(state.size() + predicate.size()),
+			                   true, note);
+			return probe;
+		}
+		if (function == "choose") {
+			auto model = ModelOverride(args, 2, note);
+			string state;
+			bool exact = !args.empty() && ArgText(args[0], state) && args.size() > 1 && args[1].constant;
+			auto target = ResolveRole(context, "decision", model);
+			probe.model = target.model_id;
+			if (!exact) {
+				probe.note = note;
+				return probe;
+			}
+			Json questions;
+			string categories;
+			vector<string> labels;
+			if (ArgList(args[1], labels)) {
+				questions = ChoiceQuestionsFromLabels(labels);
+				for (auto &label : labels) {
+					categories += label;
+				}
+			} else if (ArgText(args[1], categories)) {
+				questions = ChoiceQuestionsFromObject(ParseJsonOrThrow(categories, "categories"));
+			} else {
+				probe.note = note;
+				return probe;
+			}
+			auto body = DecisionBody(EncodeState(state), std::move(questions), target.model_id);
+			return ProbeBuilt(context, "decision", model, body, static_cast<double>(state.size() + categories.size()),
+			                  true, note);
+		}
+		if (function == "decide") {
+			auto model = ModelOverride(args, 2, note);
+			string state;
+			string questions;
+			bool exact = !args.empty() && ArgText(args[0], state) && args.size() > 1 && ArgText(args[1], questions);
+			auto target = ResolveRole(context, "decision", model);
+			probe.model = target.model_id;
+			if (!exact) {
+				probe.note = note;
+				return probe;
+			}
+			auto body = DecisionBody(EncodeState(state), ParseJsonOrThrow(questions, "questions"), target.model_id);
+			return ProbeBuilt(context, "decision", model, body, static_cast<double>(state.size() + questions.size()),
+			                  true, note);
+		}
+		if (function == "locate") {
+			auto model = ModelOverride(args, 2, note);
+			string state;
+			string target_text;
+			bool exact = !args.empty() && ArgText(args[0], state) && args.size() > 1 && ArgText(args[1], target_text);
+			auto target = ResolveRole(context, "vision", model);
+			probe.model = target.model_id;
+			probe.kind = "decision";
+			if (!exact) {
+				probe.note = note;
+				return probe;
+			}
+			Json question = Json::Object();
+			question.Set("type", Json::String("box"));
+			question.Set("instructions", Json::String(Trim(target_text)));
+			Json questions = Json::Object();
+			questions.Set("result", std::move(question));
+			auto body = DecisionBody(EncodeState(state), std::move(questions), target.model_id);
+			return ProbeBuilt(context, "vision", model, body, static_cast<double>(state.size() + target_text.size()),
+			                  true, note);
+		}
+		if (function == "truth_rank") {
+			auto model = ModelOverride(args, 3, note);
+			string state;
+			string question;
+			vector<string> levels;
+			bool exact = !args.empty() && ArgText(args[0], state) && args.size() > 2 && ArgText(args[1], question) &&
+			             ArgList(args[2], levels);
+			auto target = ResolveRole(context, "decision", model);
+			probe.model = target.model_id;
+			if (!exact) {
+				probe.note = note;
+				return probe;
+			}
+			Json criteria = Json::Array();
+			double chars = static_cast<double>(state.size() + question.size());
+			for (auto &level : levels) {
+				criteria.arr.push_back(Json::String(Trim(level)));
+				chars += static_cast<double>(level.size());
+			}
+			Json spec = Json::Object();
+			spec.Set("type", Json::String("score"));
+			spec.Set("instructions", Json::String(Trim(question)));
+			spec.Set("criteria", std::move(criteria));
+			Json questions = Json::Object();
+			questions.Set("result", std::move(spec));
+			auto body = DecisionBody(EncodeState(state), std::move(questions), target.model_id);
+			return ProbeBuilt(context, "decision", model, body, chars, true, note);
+		}
+		auto target = ResolveRole(context, "decision", "");
+		probe.model = target.model_id;
+		probe.note = note;
+	} catch (const std::exception &ex) {
+		probe.exact = false;
+		probe.cached = false;
+		AddNote(probe.note, ex.what());
+	}
+	return probe;
+}
+
+ExplainProbe ProbeTreeFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args) {
+	ExplainProbe probe;
+	probe.kind = "decision";
+	probe.invocations = 1;
+	probe.prompt_chars = ConstantChars(args);
+	string note;
+	try {
+		if (function == "semantic_case") {
+			bool with_thresholds = args.size() > 3 && args[3].type.id() == LogicalTypeId::LIST;
+			auto model = ModelOverride(args, with_thresholds ? 5 : 4, note);
+			string state;
+			bool state_known = !args.empty() && ArgText(args[0], state);
+			vector<string> predicates;
+			vector<string> labels;
+			vector<double> thresholds;
+			bool shape = args.size() > 2 && ArgList(args[1], predicates) && ArgList(args[2], labels);
+			if (with_thresholds && args[3].constant && !args[3].value.IsNull()) {
+				for (auto &child : ListValue::GetChildren(args[3].value)) {
+					thresholds.push_back(child.IsNull() ? 0.5 : child.GetValue<double>());
+				}
+			}
+			string otherwise = "unmatched";
+			idx_t otherwise_index = with_thresholds ? 4 : 3;
+			if (otherwise_index < args.size()) {
+				ArgText(args[otherwise_index], otherwise);
+			}
+			auto target = ResolveRole(context, "decision", model);
+			probe.model = target.model_id;
+			if (!shape) {
+				AddNote(probe.note, "semantic_case predicates are not constant");
+				AddNote(probe.note, note);
+				return probe;
+			}
+			auto tree = SemanticTree(predicates, labels, thresholds, otherwise);
+			probe = CostTree(context, tree, state_known, state, model, 16, 1, "");
+			AddNote(probe.note, note);
+			return probe;
+		}
+		string model_override;
+		int32_t max_steps = 16;
+		string tree_json;
+		bool have_tree = false;
+		bool state_known = false;
+		string state;
+		double scale = 1;
+		string scale_note;
+		if (function == "run_tree") {
+			model_override = ModelOverride(args, 3, note);
+			if (args.size() > 2 && args[2].constant && !args[2].value.IsNull() &&
+			    args[2].value.type().id() == LogicalTypeId::INTEGER) {
+				max_steps = args[2].value.GetValue<int32_t>();
+			}
+			string name;
+			if (args.empty() || !ArgText(args[0], name) || !LoadTree(context, name, tree_json)) {
+				auto target = ResolveRole(context, "decision", model_override);
+				probe.model = target.model_id;
+				probe.invocations = 0;
+				probe.note = "named tree was not found";
+				AddNote(probe.note, note);
+				return probe;
+			}
+			have_tree = true;
+			state_known = args.size() > 1 && ArgText(args[1], state);
+		} else {
+			model_override = ModelOverride(args, 3, note);
+			if (args.size() > 2 && args[2].constant && !args[2].value.IsNull() &&
+			    args[2].value.type().id() == LogicalTypeId::INTEGER) {
+				max_steps = args[2].value.GetValue<int32_t>();
+			}
+			have_tree = args.size() > 1 && ArgText(args[1], tree_json);
+			if (function == "decision_tree_batch") {
+				vector<string> states;
+				if (!args.empty() && ArgList(args[0], states)) {
+					scale = static_cast<double>(states.empty() ? 0 : states.size());
+					state_known = scale == 1;
+					if (state_known) {
+						state = states[0];
+					} else if (scale > 1 && have_tree) {
+						// Each state is its own walk. Sum them below.
+						auto tree = CheckedTree(tree_json);
+						auto target = ResolveRole(context, "decision", model_override);
+						probe.model = target.model_id;
+						probe.exact = true;
+						bool assumed = false;
+						for (auto &one : states) {
+							Cursor cursor;
+							cursor.active = true;
+							cursor.max_steps = max_steps;
+							cursor.node = tree;
+							cursor.evidence = EncodeState(one);
+							auto walked = WalkCached(context, cursor, target, assumed);
+							probe.invocations += walked.calls;
+							probe.prompt_chars += walked.chars;
+						}
+						probe.cached = probe.invocations == 0;
+						probe.assumed_half = assumed;
+						if (probe.cached) {
+							probe.note = "cache key hit";
+						}
+						if (assumed) {
+							AddNote(probe.note, "tree branches assumed 0.5");
+						}
+						AddNote(probe.note, note);
+						return probe;
+					}
+				} else {
+					scale_note = "batch list length unknown; assumed 1";
+				}
+			} else {
+				state_known = !args.empty() && ArgText(args[0], state);
+			}
+		}
+		if (!have_tree) {
+			auto target = ResolveRole(context, "decision", model_override);
+			probe.model = target.model_id;
+			probe.note = "tree is not constant; estimated as one decision";
+			AddNote(probe.note, note);
+			AddNote(probe.note, scale_note);
+			return probe;
+		}
+		auto tree = CheckedTree(tree_json);
+		probe = CostTree(context, tree, state_known, state, model_override, max_steps, scale, scale_note);
+		AddNote(probe.note, note);
+		return probe;
+	} catch (const std::exception &ex) {
+		probe.exact = false;
+		probe.cached = false;
+		AddNote(probe.note, ex.what());
+		if (probe.model.empty()) {
+			try {
+				probe.model = ResolveRole(context, "decision", "").model_id;
+			} catch (const std::exception &) {
+			}
+		}
+	}
+	return probe;
+}
+
 } // namespace rvbbit
 } // namespace duckdb

@@ -26,6 +26,7 @@ void RegisterEmbeddingFunctions(ExtensionLoader &loader);
 void RegisterLlmFunctions(ExtensionLoader &loader);
 void RegisterOperatorFunctions(ExtensionLoader &loader);
 void RegisterGrammar(ExtensionLoader &loader);
+void RegisterExplainCost(ExtensionLoader &loader);
 
 void SetNull(Vector &result, idx_t row) {
 	result.SetValue(row, Value(result.GetType()));
@@ -577,6 +578,7 @@ void LoadInternal(ExtensionLoader &loader) {
 	rvbbit::RegisterLlmFunctions(loader);
 	rvbbit::RegisterOperatorFunctions(loader);
 	rvbbit::RegisterGrammar(loader);
+	rvbbit::RegisterExplainCost(loader);
 	rvbbit::RegisterMcpFunctions(loader);
 }
 

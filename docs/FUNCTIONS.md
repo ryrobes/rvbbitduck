@@ -13,6 +13,7 @@ Examples use `SET rvbbit_transport = 'mock'`, so the outputs below are the mock 
 - [Embeddings and NEAREST](#embeddings-and-nearest)
 - [Vision, locate, and rank](#vision-locate-and-rank)
 - [Ledger](#ledger)
+- [Cost estimate](#cost-estimate)
 - [Operator DDL](#operator-ddl)
 - [Session and test helpers](#session-and-test-helpers)
 - [Grammar](#grammar)
@@ -534,6 +535,25 @@ Builds the JSON object the macros pass as tool arguments. A NULL value is omitte
 ### `rvbbit.mcp_is_error(result VARCHAR) → BOOLEAN`
 
 True when that JSON has `"isError": true`. `CALL MCP` uses it for the `is_error` column.
+
+## Cost estimate
+
+### `rvbbit.explain_cost(sql VARCHAR) → TABLE(node_type VARCHAR, function VARCHAR, model VARCHAR, arg_source VARCHAR, args_preview VARCHAR, est_rows DOUBLE, cache_hit_rate DOUBLE, est_calls DOUBLE, est_prompt_tokens DOUBLE, est_completion_tokens DOUBLE, est_cost_usd DOUBLE, est_latency_ms DOUBLE, confidence VARCHAR, notes VARCHAR)`
+
+Plans `sql` and estimates rvbbit model and MCP calls without running the statement. The last row is `TOTAL`. `cache_hit_rate`, token, cost, and latency cells are NULL when the ledger has no history for that model. A constant call probes the same cache key runtime uses, so a hit is 0 calls.
+
+```sql
+SELECT function, est_calls, est_cost_usd, confidence, notes
+FROM rvbbit.explain_cost($$
+  SELECT rvbbit.truth(body, 'the customer wants to cancel')
+  FROM tickets
+  LIMIT 100
+$$);
+```
+
+`ESTIMATE <query>` and `EXPLAIN RVBBIT <query>` are the grammar spellings. They are off until `SET active_grammar_extensions = ['rvbbit']`. Plain `EXPLAIN` is unchanged.
+
+The estimate does not sample column text, so a token fallback of `characters / 4` only sees constants. Row counts are DuckDB's cardinality. A model read from a column is priced as the session default. Retries are not included. A tree branch with no cached judgment uses probability 0.5. Aggregates are counted by group and batch, not by input row. MCP is an invocation count; `mcp_rows` is not called while estimating.
 
 ### Grammar
 

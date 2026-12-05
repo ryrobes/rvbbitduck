@@ -1541,5 +1541,131 @@ void RegisterOperatorFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(operators);
 }
 
+namespace {
+
+void AddOpNote(string &note, const string &extra) {
+	if (extra.empty()) {
+		return;
+	}
+	if (!note.empty()) {
+		note += "; ";
+	}
+	note += extra;
+}
+
+bool OpArgText(const ExplainArg &arg, string &out) {
+	if (!arg.constant || arg.value.IsNull() || arg.value.type().id() != LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	out = StringValue::Get(arg.value);
+	return true;
+}
+
+int OperatorHttpCalls(const Operator &op, string &note) {
+	int calls = 1;
+	if (!op.steps.empty()) {
+		try {
+			auto steps = Json::Parse(op.steps);
+			if (steps.IsArray()) {
+				int llm = 0;
+				for (auto &step : steps.arr) {
+					auto kind = step.Find("kind");
+					if (kind && kind->IsString() && kind->str == "llm") {
+						llm++;
+					}
+				}
+				if (llm > 0) {
+					calls = llm;
+				}
+			}
+		} catch (const std::exception &) {
+		}
+	}
+	if (!op.takes.empty()) {
+		try {
+			auto plan = Json::Parse(op.takes);
+			int factor = 1;
+			if (auto value = plan.Find("factor"); value && value->IsNumber()) {
+				factor = std::max(1, std::min(12, static_cast<int>(value->num)));
+			}
+			calls = factor;
+			if (auto reduce = plan.Find("reduce"); reduce && reduce->IsString() && Lower(reduce->str) == "evaluator") {
+				calls += 1;
+			}
+		} catch (const std::exception &) {
+		}
+	}
+	if (!op.retry.empty()) {
+		AddOpNote(note, "retry may add calls; estimated the first attempt");
+	}
+	return calls;
+}
+
+} // namespace
+
+ExplainProbe ProbeOperatorFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args) {
+	ExplainProbe probe;
+	probe.kind = "chat";
+	probe.invocations = 1;
+	try {
+		string name = function;
+		vector<ExplainArg> op_args = args;
+		if (function == "exec") {
+			string op_name;
+			if (args.empty() || !OpArgText(args[0], op_name)) {
+				probe.model = ResolveRole(context, "chat", "").model_id;
+				probe.note = "runtime operator name comes from a column";
+				return probe;
+			}
+			name = op_name;
+			op_args.assign(args.begin() + 1, args.end());
+		}
+		auto op = CopyOf(name);
+		string note;
+		probe.invocations = OperatorHttpCalls(op, note);
+		auto requested = OperatorModel(context, op);
+		auto target = ResolveRole(context, "chat", requested);
+		probe.model = target.model_id;
+		bool all = op.arg_names.size() <= op_args.size();
+		Json inputs = Json::Object();
+		double chars = 0;
+		for (idx_t i = 0; i < op.arg_names.size(); i++) {
+			string text;
+			if (i >= op_args.size() || !OpArgText(op_args[i], text)) {
+				all = false;
+				continue;
+			}
+			inputs.Set(op.arg_names[i], Json::String(text));
+			chars += static_cast<double>(text.size());
+		}
+		if (all && !op.arg_names.empty()) {
+			auto user = Render(op.user_prompt, inputs, nullptr, "", 1);
+			chars = static_cast<double>(user.size() + op.system_prompt.size());
+			string payload;
+			probe.exact = true;
+			probe.cached = CacheGet(context, FinalCacheKey(op, inputs, target), payload);
+			AddOpNote(note, probe.cached ? "cache key hit" : "cache key miss");
+		} else if (op.arg_names.empty()) {
+			probe.exact = true;
+			string payload;
+			Json empty = Json::Object();
+			probe.cached = CacheGet(context, FinalCacheKey(op, empty, target), payload);
+			chars = static_cast<double>(op.system_prompt.size() + op.user_prompt.size());
+			AddOpNote(note, probe.cached ? "cache key hit" : "cache key miss");
+		}
+		probe.prompt_chars = chars * probe.invocations;
+		probe.note = note;
+	} catch (const std::exception &ex) {
+		probe.note = ex.what();
+		if (probe.model.empty()) {
+			try {
+				probe.model = ResolveRole(context, "chat", "").model_id;
+			} catch (const std::exception &) {
+			}
+		}
+	}
+	return probe;
+}
+
 } // namespace rvbbit
 } // namespace duckdb

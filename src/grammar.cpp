@@ -12,6 +12,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
@@ -474,16 +475,51 @@ arena_ptr<TransformResultValue> FinalizeCallMcp(PEGTransformer &transformer, Par
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(select));
 }
 
+unique_ptr<SQLStatement> ExplainCostStatement(const string &sql) {
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(sql));
+	auto ref = make_uniq<TableFunctionRef>();
+	ref->function = make_uniq<FunctionExpression>(
+	    QualifiedName(Identifier(), Identifier("rvbbit"), Identifier("explain_cost")), std::move(args));
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(make_uniq<StarExpression>());
+	node->from_table = std::move(ref);
+	auto select = make_uniq<SelectStatement>();
+	select->node = std::move(node);
+	return std::move(select);
+}
+
+arena_ptr<TransformResultValue> FinalizeEstimate(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	if (list.GetChildren().size() < 2) {
+		BadShape(parse_result, "ESTIMATE");
+	}
+	auto inner = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(1));
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(ExplainCostStatement(inner->ToString()));
+}
+
+arena_ptr<TransformResultValue> FinalizeExplainRvbbit(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	if (list.GetChildren().size() < 3) {
+		BadShape(parse_result, "EXPLAIN RVBBIT");
+	}
+	auto inner = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(2));
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(ExplainCostStatement(inner->ToString()));
+}
+
 class RvbbitGrammarExtension : public GrammarExtension {
 public:
 	RvbbitGrammarExtension()
-	    : GrammarExtension("rvbbit", "Semantic predicates, SEMANTIC CASE, CREATE DECISION TREE, and FROM/CALL MCP. "
+	    : GrammarExtension("rvbbit", "Semantic predicates, SEMANTIC CASE, CREATE DECISION TREE, FROM/CALL MCP, "
+	                                 "and ESTIMATE / EXPLAIN RVBBIT. "
 	                                 "Opt-in via active_grammar_extensions. Every form desugars to rvbbit.* functions.") {
 	}
 
 	vector<GrammarChange> GetChanges() const override {
 		vector<GrammarChange> changes;
-		for (auto word : {"'SEMANTIC'", "'ABOVE'", "'DECISION'", "'TREE'", "'DECIDE'", "'MCP'", "'IDEMPOTENCY'"}) {
+		for (auto word :
+		     {"'SEMANTIC'", "'ABOVE'", "'DECISION'", "'TREE'", "'DECIDE'", "'MCP'", "'IDEMPOTENCY'", "'ESTIMATE'",
+		      "'RVBBIT'"}) {
 			changes.push_back(GrammarChange::AddChoice("UnreservedKeyword", word));
 		}
 		changes.push_back(GrammarChange::AddRule(
@@ -537,6 +573,16 @@ public:
 			    return Start(transformer, result, FinalizeCallMcp);
 		    }));
 		changes.push_back(GrammarChange::AddRule(
+		    "RvbbitEstimate <- 'ESTIMATE' Statement",
+		    [](PEGTransformer &transformer, ParseResult &result) {
+			    return Start(transformer, result, FinalizeEstimate);
+		    }));
+		changes.push_back(GrammarChange::AddRule(
+		    "RvbbitExplainRvbbit <- 'EXPLAIN' 'RVBBIT' Statement",
+		    [](PEGTransformer &transformer, ParseResult &result) {
+			    return Start(transformer, result, FinalizeExplainRvbbit);
+		    }));
+		changes.push_back(GrammarChange::AddRule(
 		    "RvbbitRelationExpr <- RvbbitAtom Identifier RvbbitAtom",
 		    [](PEGTransformer &transformer, ParseResult &result) {
 			    return Start(transformer, result, FinalizeRelation);
@@ -550,6 +596,10 @@ public:
 		// out of a committed CREATE token.
 		changes.push_back(GrammarChange::PrependChoice("Statement", "RvbbitCreateDecisionTree"));
 		changes.push_back(GrammarChange::PrependChoice("Statement", "RvbbitCallMcp"));
+		// ESTIMATE and EXPLAIN RVBBIT are tried before core ExplainStatement.
+		// PrependChoice puts the last call first, so EXPLAIN RVBBIT is tried before ESTIMATE.
+		changes.push_back(GrammarChange::PrependChoice("Statement", "RvbbitEstimate"));
+		changes.push_back(GrammarChange::PrependChoice("Statement", "RvbbitExplainRvbbit"));
 		changes.push_back(GrammarChange::PrependChoice("InnerTableRef", "RvbbitMcpTable"));
 		return changes;
 	}

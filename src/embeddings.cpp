@@ -998,5 +998,161 @@ void RegisterEmbeddingFunctions(ExtensionLoader &loader) {
 	    LogicalType::VARCHAR, EmbedIndexFunction));
 }
 
+namespace {
+
+bool EmbedArgText(const ExplainArg &arg, string &out) {
+	if (!arg.constant || arg.value.IsNull() || arg.value.type().id() != LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	out = StringValue::Get(arg.value);
+	return true;
+}
+
+void UniqueTexts(vector<string> &texts) {
+	vector<string> unique;
+	for (auto &text : texts) {
+		if (Trim(text).empty()) {
+			continue;
+		}
+		if (std::find(unique.begin(), unique.end(), text) == unique.end()) {
+			unique.push_back(text);
+		}
+	}
+	texts = std::move(unique);
+}
+
+} // namespace
+
+ExplainProbe ProbeEmbedTexts(ClientContext &context, const vector<string> &texts, const string &mode,
+                             const string &model_override) {
+	ExplainProbe probe;
+	probe.kind = "embed";
+	probe.exact = true;
+	try {
+		auto settings = LoadSettings(context);
+		auto provider = ResolveProvider(context, settings);
+		auto target = ResolveRole(context, "embed", model_override);
+		probe.model = target.model_id;
+		double misses = 0;
+		double chars = 0;
+		for (auto &text : texts) {
+			if (Trim(text).empty()) {
+				continue;
+			}
+			auto prepared = ApplyModePrefix(text, mode, target.model_id);
+			string payload;
+			if (CacheGet(context, EmbedCacheKey(target, provider.embed_dim, prepared), payload)) {
+				continue;
+			}
+			misses += 1;
+			chars += static_cast<double>(prepared.size());
+		}
+		probe.invocations = misses;
+		probe.prompt_chars = chars;
+		probe.cached = misses == 0;
+		probe.note = probe.cached ? "cache key hit" : "cache key miss";
+	} catch (const std::exception &ex) {
+		probe.exact = false;
+		probe.invocations = static_cast<double>(texts.size());
+		probe.note = ex.what();
+	}
+	return probe;
+}
+
+ExplainProbe ProbeEmbedFunction(ClientContext &context, const string &function, const vector<ExplainArg> &args) {
+	ExplainProbe probe;
+	probe.kind = "embed";
+	probe.invocations = 1;
+	try {
+		if (function == "embed_index") {
+			probe.model = ResolveRole(context, "embed", "").model_id;
+			probe.invocations = 0;
+			probe.note = "embed_index row count is not estimated without reading the table";
+			return probe;
+		}
+		if (function == "embed") {
+			string model;
+			if (args.size() > 2 && !args[2].constant) {
+				probe.note = "runtime model comes from a column";
+			} else if (args.size() > 2 && args[2].constant && !args[2].value.IsNull() &&
+			           args[2].value.type().id() == LogicalTypeId::VARCHAR) {
+				model = StringValue::Get(args[2].value);
+			}
+			string mode;
+			if (args.size() > 1 && args[1].constant && !args[1].value.IsNull() &&
+			    args[1].value.type().id() == LogicalTypeId::VARCHAR) {
+				mode = StringValue::Get(args[1].value);
+			}
+			string text;
+			if (!args.empty() && EmbedArgText(args[0], text)) {
+				return ProbeEmbedTexts(context, {text}, mode, model);
+			}
+			probe.model = ResolveRole(context, "embed", model).model_id;
+			if (!args.empty() && args[0].constant && !args[0].value.IsNull() &&
+			    args[0].value.type().id() == LogicalTypeId::VARCHAR) {
+				probe.prompt_chars = static_cast<double>(StringValue::Get(args[0].value).size());
+			}
+			return probe;
+		}
+		vector<string> texts;
+		bool all = true;
+		auto take = [&](idx_t index) {
+			if (index >= args.size()) {
+				all = false;
+				return;
+			}
+			string text;
+			if (EmbedArgText(args[index], text)) {
+				texts.push_back(text);
+				return;
+			}
+			if (args[index].constant && !args[index].value.IsNull() &&
+			    args[index].value.type().id() == LogicalTypeId::LIST) {
+				for (auto &child : ListValue::GetChildren(args[index].value)) {
+					if (!child.IsNull() && child.type().id() == LogicalTypeId::VARCHAR) {
+						texts.push_back(StringValue::Get(child));
+					}
+				}
+				return;
+			}
+			all = false;
+		};
+		if (function == "similarity") {
+			take(0);
+			take(1);
+			probe.invocations = 2;
+		} else if (function == "nearest_label") {
+			take(0);
+			take(1);
+			probe.invocations = 1;
+		} else {
+			probe.model = ResolveRole(context, "embed", "").model_id;
+			return probe;
+		}
+		if (!all) {
+			probe.model = ResolveRole(context, "embed", "").model_id;
+			if (function == "nearest_label") {
+				probe.note = "nearest_label conditions are not constant; list length is unknown";
+				probe.invocations = 1;
+			}
+			return probe;
+		}
+		UniqueTexts(texts);
+		if (function == "similarity") {
+			probe.invocations = static_cast<double>(texts.size());
+		}
+		return ProbeEmbedTexts(context, texts, "", "");
+	} catch (const std::exception &ex) {
+		probe.note = ex.what();
+		if (probe.model.empty()) {
+			try {
+				probe.model = ResolveRole(context, "embed", "").model_id;
+			} catch (const std::exception &) {
+			}
+		}
+	}
+	return probe;
+}
+
 } // namespace rvbbit
 } // namespace duckdb

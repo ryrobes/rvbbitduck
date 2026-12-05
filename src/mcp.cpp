@@ -1954,7 +1954,7 @@ unique_ptr<FunctionData> ToolsBind(ClientContext &context, TableFunctionBindInpu
 	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN,
 	         LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	auto data = make_uniq<RowsData>();
-	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+	if (input.inputs.empty() || input.inputs[0].IsNull() || ExplainCostActive()) {
 		return std::move(data);
 	}
 	auto server = RequireServer(StringValue::Get(input.inputs[0]));
@@ -1994,7 +1994,7 @@ unique_ptr<FunctionData> ResourcesBind(ClientContext &context, TableFunctionBind
 	names = {Identifier("uri"), Identifier("name"), Identifier("description"), Identifier("mime_type")};
 	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	auto data = make_uniq<RowsData>();
-	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+	if (input.inputs.empty() || input.inputs[0].IsNull() || ExplainCostActive()) {
 		return std::move(data);
 	}
 	auto server = RequireServer(StringValue::Get(input.inputs[0]));
@@ -2072,6 +2072,11 @@ unique_ptr<FunctionData> McpRowsBind(ClientContext &context, TableFunctionBindIn
                                     vector<Identifier> &names) {
 	auto data = make_uniq<RowsData>();
 	if (input.inputs.size() < 2 || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		names = {Identifier("value")};
+		types = {LogicalType::VARCHAR};
+		return std::move(data);
+	}
+	if (ExplainCostActive()) {
 		names = {Identifier("value")};
 		types = {LogicalType::VARCHAR};
 		return std::move(data);
@@ -2372,6 +2377,9 @@ unique_ptr<FunctionData> WrapBind(ClientContext &context, TableFunctionBindInput
 	if (schema.empty()) {
 		schema = DefaultWrapSchema(server_name);
 	}
+	if (ExplainCostActive()) {
+		return std::move(data);
+	}
 	auto server = RequireServer(server_name);
 	EnsureConnected(*server, context);
 	struct Planned {
@@ -2476,6 +2484,9 @@ unique_ptr<FunctionData> UnwrapBind(ClientContext &context, TableFunctionBindInp
 	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		throw InvalidInputException("rvbbit.mcp_unwrap needs a server name");
+	}
+	if (ExplainCostActive()) {
+		return std::move(data);
 	}
 	auto rows = DropWrappedMacros(context, StringValue::Get(input.inputs[0]), UnwrapSchema(input));
 	data->rows = std::move(rows);

@@ -101,10 +101,9 @@ struct CacheEntry {
 
 class Engine {
 public:
-	static Engine &Get() {
-		static Engine engine;
-		return engine;
-	}
+	// Not inline. MSVC can give an inline function its own static local at each
+	// call site, so FetchPost and max_post_batch() would see different engines.
+	static Engine &Get();
 
 	std::mutex mu;
 	std::condition_variable cv;
@@ -221,6 +220,16 @@ public:
 		lru.push_back(CacheEntry {key, payload});
 	}
 };
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+Engine &Engine::Get() {
+	static Engine engine;
+	return engine;
+}
 
 string Endpoint(const ProviderConfig &provider, const string &kind) {
 	if (kind == "chat") {

@@ -78,7 +78,7 @@ SELECT requests FROM rvbbit.spend();
 
 # A file written with a naive UTC timestamp still opens, and the column is TIMESTAMPTZ.
 statement ok
-ATTACH '/tmp/rvbbit_old_ledger.duckdb' AS oldled;
+ATTACH 'rvbbit_old_ledger.duckdb' AS oldled;
 
 statement ok
 CREATE OR REPLACE TABLE oldled.ledger(
@@ -96,7 +96,7 @@ statement ok
 DETACH oldled;
 
 statement ok
-SET rvbbit_cache_path='/tmp/rvbbit_old_ledger.duckdb';
+SET rvbbit_cache_path='rvbbit_old_ledger.duckdb';
 
 query I
 SELECT model FROM rvbbit.ledger() WHERE seq = 7;
@@ -115,7 +115,7 @@ SELECT cost FROM rvbbit.ledger() WHERE seq = 7;
 
 # A second path replaces the in-memory ledger with that file.
 statement ok
-ATTACH '/tmp/rvbbit_other_ledger.duckdb' AS otherled;
+ATTACH 'rvbbit_other_ledger.duckdb' AS otherled;
 
 statement ok
 CREATE OR REPLACE TABLE otherled.ledger(
@@ -133,7 +133,7 @@ statement ok
 DETACH otherled;
 
 statement ok
-SET rvbbit_cache_path='/tmp/rvbbit_other_ledger.duckdb';
+SET rvbbit_cache_path='rvbbit_other_ledger.duckdb';
 
 query I
 SELECT count(*) FROM rvbbit.ledger() WHERE seq = 7;

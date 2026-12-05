@@ -8,7 +8,7 @@ statement ok
 SET rvbbit_transport='mock';
 
 statement ok
-SET rvbbit_cache_path='/tmp/rvbbitduck-test-cache.duckdb';
+SET rvbbit_cache_path='rvbbitduck-test-cache.duckdb';
 
 statement ok
 SELECT rvbbit.cache_purge();

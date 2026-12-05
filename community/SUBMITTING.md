@@ -29,13 +29,54 @@ Checked against `duckdb/community-extensions` `main` in December 2026:
 | `wasm_mvp`, `wasm_eh`, `wasm_threads` | excluded | libcurl is not linked for emscripten. `__EMSCRIPTEN__` already raises instead of posting. A stub binary would still have no OpenRouter or MCP transport. |
 | musl and `windows_arm64` | not claimed | They stay opt-in. They are not excluded and not requested. |
 
-## Before opening the community-extensions PR
+## Green distribution commit
 
-1. `repo.ref` must be a commit whose community distribution run is green on every claimed platform. `575c26179fa8b31c002a0b1e0e9b61f66086ae2d` and `3fecc6c94a15de83bcd557159ba19e5b589dcbb6` are not that commit: macOS, Windows, and the Linux test phase failed there.
-2. After the next distribution run is green, put that SHA in `repo.ref`. A commit that only changes `community/` does not start a new distribution build.
-3. Copy `community/description.yml` to `extensions/rvbbit/description.yml` in a fork of `duckdb/community-extensions`. The directory name must be `rvbbit`.
-4. Do not change `repo.ref` to a commit that has not passed the distribution workflow.
-5. The PR should contain only that descriptor unless DuckDB's review asks for something else.
+`repo.ref` is `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`.
+
+Community distribution run: https://github.com/ryrobes/rvbbitduck/actions/runs/47498090717
+
+| Platform | Result |
+|---|---|
+| `linux_amd64` | success, including tests |
+| `linux_arm64` | success. Community CI does not run the test phase for this arch. |
+| `osx_arm64` | success, including tests |
+| `osx_amd64` | success. This arch is cross-compiled; tests run on `osx_arm64`. |
+| `windows_amd64` | success, including tests |
+| `wasm_mvp`, `wasm_eh`, `wasm_threads`, `windows_amd64_mingw` | skipped. They are excluded. |
+
+A later commit that only changes `community/` or markdown does not start a new distribution build. Do not point `repo.ref` at that commit.
+
+## Opening the community-extensions PR
+
+Do this only after Ryan approves. This repository does not open that PR.
+
+1. Fork `duckdb/community-extensions` and branch from `main`.
+2. Copy `community/description.yml` to `extensions/rvbbit/description.yml`. The directory name must equal `extension.name`.
+3. The PR diff should be that one file.
+4. Open the PR against `duckdb/community-extensions` `main`.
+
+Title:
+
+```text
+Add the rvbbit community extension
+```
+
+Body:
+
+```text
+Add `rvbbit` for DuckDB 2.0.1 (`v2.0-cyanoptera`).
+
+`repo.ref` is `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`, whose community distribution run is green on every claimed platform: https://github.com/ryrobes/rvbbitduck/actions/runs/47498090717
+
+Claimed: `linux_amd64`, `linux_arm64`, `osx_arm64`, `osx_amd64` (opt-in), `windows_amd64`.
+Excluded: `wasm_mvp`, `wasm_eh`, `wasm_threads` (no libcurl transport), `windows_amd64_mingw` (MSVC `windows_amd64` is the Windows build).
+
+`LOAD rvbbit` does not open a network connection and does not autoload. The hello-world example uses `SET rvbbit_transport = 'mock'` and needs no API key. A live call needs `OPENROUTER_API_KEY` or `CREATE SECRET (TYPE openrouter, ...)`.
+
+HTTP is this extension's `vcpkg.json` dependency `curl[ssl,http2]` at the 2.0.1 baseline `cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3`. No merged vcpkg manifest and no `vcpkg_commit` override.
+
+On Windows, OpenRouter HTTP works. MCP raises at runtime: stdio needs POSIX, and the MCP HTTP client is compiled only for POSIX. Grammar (`MEANS`, `FROM MCP`) stays off until `SET active_grammar_extensions = ['rvbbit']`.
+```
 
 ## Review notes that are not blockers for 2.0.1
 
@@ -43,3 +84,4 @@ Checked against `duckdb/community-extensions` `main` in December 2026:
 - The C++ extension API, including `GrammarExtension`, is not stable across DuckDB releases. A later DuckDB version needs the `ref_next` process in community-extensions `UPDATING.md`.
 - This repository does not sign extension binaries. Community deploy publishes whatever that pipeline uploads. Unsigned-install policy is DuckDB's, not a key we mint here.
 - Windows MCP is a deliberate runtime error, not a missing compile. Do not describe Windows MCP as supported in the community listing.
+- MSVC identical-code folding merges functions with the same machine code. DuckDB then treats aggregates with the same callback addresses as one function. `summarize_collection` and `consensus` each touch a distinct volatile so they stay separate. The Windows test on the pinned commit checks both result texts and `max_post_batch() >= 8`.

@@ -43,9 +43,9 @@ The extension you `LOAD` is named `rvbbit`. Functions live in the `rvbbit` schem
 
 Pinned to DuckDB **2.0.1** (`v2.0.1`, `8d78114e90a53823803660bf821f6073ac87da8c`) via the official C++ extension template. `extension-ci-tools` is the `v2.0-cyanoptera` branch, which is the ref `duckdb/community-extensions` uses for 2.0.1. HTTP is this extension's libcurl client: `vcpkg.json` pins `curl[ssl,http2]` at baseline `2026.06.24` (`cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3`), connections are reused, HTTP/2 is requested when the peer allows it, and httpfs is not required. The Linux test workflow links the system libcurl. The community distribution workflow installs that vcpkg pin.
 
-### Community extension (not published yet)
+### Community extension (pending acceptance)
 
-The descriptor draft is `community/description.yml`. It is not in `duckdb/community-extensions` until that submission is approved. After it is accepted, a DuckDB 2.0.1 build installs it with:
+This install does not work until DuckDB accepts the submission. The draft descriptor is `community/description.yml`. After that pull request is merged, a DuckDB 2.0.1 build installs it with:
 
 ```sql
 INSTALL rvbbit FROM community;

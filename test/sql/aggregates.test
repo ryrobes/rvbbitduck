@@ -134,6 +134,11 @@ WHERE label IN ('x', 'y');
 16
 
 # Four aggregates over the same groups share one chat POST.
+# One thread, so one hash table finalizes every group in that POST.
+# threads=4 above is the parallel correctness check; partitions there can post separately.
+statement ok
+SET threads=1;
+
 statement ok
 SELECT rvbbit.http_log_reset();
 

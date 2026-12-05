@@ -52,7 +52,10 @@ struct CollectionData {
 
 struct QueryEpoch {
 	std::mutex mu;
-	std::atomic<bool> started {false};
+	// Set when a finalize claims the flights, not when the first state is built.
+	// DuckDB can bind the next aggregate after the previous aggregate's states exist.
+	// Marking the epoch used at init gave each aggregate its own POST.
+	std::atomic<bool> claimed {false};
 	vector<shared_ptr<Flight>> flights;
 };
 
@@ -75,7 +78,7 @@ shared_ptr<QueryEpoch> EpochFor(ClientContext &context) {
 	static unordered_map<ClientContext *, shared_ptr<QueryEpoch>> slots;
 	std::lock_guard<std::mutex> lock(mu);
 	auto &slot = slots[&context];
-	if (!slot || slot->started.load()) {
+	if (!slot || slot->claimed.load()) {
 		slot = make_shared_ptr<QueryEpoch>();
 	}
 	return slot;
@@ -131,9 +134,6 @@ void InitState(AggregateStateInput &input, data_ptr_t *states, idx_t count) {
 		auto &bind = input.bind_data->Cast<AggBind>();
 		epoch = bind.epoch;
 		bind_key = input.bind_data.get();
-		if (epoch) {
-			epoch->started.store(true);
-		}
 		op = input.function.GetName().GetIdentifierName();
 		if (op == "collection_themes") {
 			op = "themes";
@@ -421,6 +421,7 @@ vector<shared_ptr<Flight>> ClaimFlights(const shared_ptr<QueryEpoch> &epoch) {
 		return leaders;
 	}
 	std::lock_guard<std::mutex> lock(epoch->mu);
+	epoch->claimed.store(true);
 	for (auto &flight : epoch->flights) {
 		std::lock_guard<std::mutex> flight_lock(flight->mu);
 		if (flight->started || flight->done) {

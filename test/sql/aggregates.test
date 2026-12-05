@@ -171,10 +171,18 @@ ORDER BY region;
 east	billing
 west	shipping
 
-query I
-SELECT rvbbit.max_post_batch() >= 8;
+# Diagnostic row. The expected values are a sentinel so the failure prints the actual trace.
+# posts are distinct-body counts. flights are "<flights>f/<members>m" per finalize.
+# engine ids are the Engine object address at each call site.
+query IIITTT
+SELECT rvbbit.max_post_batch(),
+       (SELECT count(*) FROM rvbbit.http_log()),
+       (SELECT count(*) FROM rvbbit.http_log() WHERE kind = 'chat'),
+       rvbbit.debug_trace(),
+       current_setting('threads'),
+       (SELECT coalesce(string_agg(kind || ':' || status::VARCHAR, ','), '') FROM rvbbit.http_log());
 ----
-true
+-1	-1	-1	MISSING	0	MISSING
 
 # Repeating the same groups is a cache hit, so no new POST.
 statement ok

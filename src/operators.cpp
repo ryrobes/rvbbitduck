@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "diag.h"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -1380,6 +1381,7 @@ vector<string> EvaluateOperators(ClientContext &context, vector<OperatorCall> ca
 		auto key = FinalCacheKey(op, calls[i].inputs, target);
 		string cached;
 		if (CacheGet(context, key, cached)) {
+			rvbbit_diag_cache_hit();
 			RecordCacheHit(context, "chat", target.model_id, target.provider, target.host);
 			outputs[i] = std::move(cached);
 			continue;

@@ -215,6 +215,13 @@ void MaxPostBatchFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+void DiagTraceFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	auto value = Value(DiagTrace());
+	for (idx_t row = 0; row < args.size(); row++) {
+		result.SetValue(row, value);
+	}
+}
+
 void HttpResetFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	HttpLogReset();
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -458,6 +465,7 @@ void RegisterSupport(ExtensionLoader &loader) {
 	loader.RegisterFunction(VolatileFun("cache_clear_memory", {}, LogicalType::BOOLEAN, CacheClearFunction));
 	loader.RegisterFunction(VolatileFun("http_log_reset", {}, LogicalType::BOOLEAN, HttpResetFunction));
 	loader.RegisterFunction(VolatileFun("max_post_batch", {}, LogicalType::BIGINT, MaxPostBatchFunction));
+	loader.RegisterFunction(VolatileFun("debug_trace", {}, LogicalType::VARCHAR, DiagTraceFunction));
 	loader.RegisterFunction(VolatileFun("mock_reset", {}, LogicalType::BOOLEAN, MockResetFunction));
 	ScalarFunctionSet mock_fail(Identifier("mock_fail_next"));
 	mock_fail.AddFunction(VolatileFun(

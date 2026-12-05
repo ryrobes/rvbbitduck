@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "diag.h"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/crypto/md5.hpp"
@@ -10,6 +11,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -229,6 +231,10 @@ __attribute__((noinline))
 Engine &Engine::Get() {
 	static Engine engine;
 	return engine;
+}
+
+static uint64_t EngineId() {
+	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Engine::Get()));
 }
 
 string Endpoint(const ProviderConfig &provider, const string &kind) {
@@ -1175,6 +1181,7 @@ FetchResult MockPost(Engine &engine, const string &kind, const string &body) {
 FetchResult PostOne(ClientContext &context, const RuntimeSettings &settings, const ResolvedTarget &target,
                     const string &kind, const string &body) {
 	auto &engine = Engine::Get();
+	rvbbit_diag_site("postone", static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&engine)));
 	string url = TargetEndpoint(target, kind);
 	if (settings.transport != "mock") {
 		throw InternalException("live HTTP is posted by LivePostMany");
@@ -1365,6 +1372,8 @@ vector<FetchResult> FetchPost(ClientContext &context, const string &kind, vector
 			engine.max_post_batch = static_cast<int64_t>(unique.size());
 		}
 	}
+	rvbbit_diag_site("fetch", static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&engine)));
+	rvbbit_diag_post(static_cast<int64_t>(unique.size()), settings.transport == "mock" ? 1 : 0);
 	if (!unique.empty() && (kind == "decision") && !target.decisions) {
 		FetchResult via_chat;
 		if (!TryDecisionViaChat(context, target, unique[0], via_chat)) {
@@ -1554,12 +1563,25 @@ void HttpLogReset() {
 	engine.log.clear();
 	engine.http_calls = 0;
 	engine.max_post_batch = 0;
+	rvbbit_diag_reset();
+	rvbbit_diag_site("reset", static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&engine)));
 }
 
 int64_t MaxPostBatch() {
 	auto &engine = Engine::Get();
+	rvbbit_diag_site("read", static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&engine)));
 	std::lock_guard<std::mutex> lock(engine.mu);
 	return engine.max_post_batch;
+}
+
+string DiagTrace() {
+	auto batch = MaxPostBatch();
+	(void)batch;
+	auto &engine = Engine::Get();
+	rvbbit_diag_site("trace", static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&engine)));
+	char buf[700];
+	rvbbit_diag_format(buf, sizeof(buf));
+	return buf;
 }
 
 void MockReset() {

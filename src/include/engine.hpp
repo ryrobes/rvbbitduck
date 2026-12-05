@@ -195,6 +195,8 @@ vector<HttpLogRow> HttpLogSnapshot();
 void HttpLogReset();
 //! Largest chat/decision/embed POST issued since the last http_log_reset, in distinct bodies.
 int64_t MaxPostBatch();
+//! One line of batching diagnostics recorded since the last http_log_reset.
+string DiagTrace();
 vector<LedgerRow> LedgerSnapshot(ClientContext &context);
 SpendSummary SpendSnapshot(ClientContext &context);
 void LedgerReset(ClientContext &context);

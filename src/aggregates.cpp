@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "diag.h"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/aggregate_function.hpp"
@@ -375,6 +376,7 @@ void FinishFlights(ClientContext &context, const vector<shared_ptr<Flight>> &lea
 			piece.categories = snap.categories;
 			pieces.push_back(std::move(piece));
 		}
+		rvbbit_diag_flight(static_cast<int>(leaders.size()), static_cast<int>(snaps.size()));
 		auto answers = JudgeAll(context, std::move(pieces));
 		unordered_map<Flight *, unordered_map<CollectionData *, string>> by_flight;
 		for (idx_t i = 0; i < answers.size(); i++) {
@@ -445,7 +447,11 @@ vector<string> AnswersFor(ClientContext &context, const shared_ptr<QueryEpoch> &
                           const vector<CollectionData *> &groups) {
 	// DuckDB finalizes one group at a time. The first call claims every group in the
 	// statement so the chat POST covers every aggregate and every region together.
-	FinishFlights(context, ClaimFlights(epoch));
+	auto leaders = ClaimFlights(epoch);
+	if (leaders.empty()) {
+		rvbbit_diag_flight(0, 0);
+	}
+	FinishFlights(context, leaders);
 	for (auto *group : groups) {
 		if (group && group->flight) {
 			WaitFlight(*group->flight);

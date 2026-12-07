@@ -37,15 +37,15 @@ The extension you `LOAD` is named `rvbbit`. Functions live in the `rvbbit` schem
 - `knn_text`, `topics`, `dedupe_groups`, and `diff` take `VARCHAR[]`, not a Postgres `regclass` plus a column name. Lists are capped at 2000 texts. `dedupe_groups` is pairwise cosine, so it is O(N²). `topics` runs a small deterministic k-means and caps k at 16. `nearest_label` is the embedding nearest-branch; `semantic_case` stays the Jev tree.
 - `image_part` checks the data-URL prefix or the PNG/JPEG signature. Pixel bounds (each side 256–1568) are enforced by Jev, not here. Remote URLs are rejected.
 - `truth_rank` follows the live Jev score shape: `criteria` is an array, and the answer is a numeric index plus a `legend`. Calliope 1.2.3 has no score-question SQL. The label returned is `legend[argmax(probabilities)]`, or the rounded index when probabilities are absent.
-- A WASM HTTP transport is only a hook. `__EMSCRIPTEN__` builds raise a clear error instead of linking libcurl. Wasm is not in the community draft.
+- A WASM HTTP transport is only a hook. `__EMSCRIPTEN__` builds raise a clear error instead of linking libcurl. Wasm is excluded from the community extension.
 
 ## Install and build
 
 Pinned to DuckDB **2.0.1** (`v2.0.1`, `8d78114e90a53823803660bf821f6073ac87da8c`) via the official C++ extension template. `extension-ci-tools` is the `v2.0-cyanoptera` branch, which is the ref `duckdb/community-extensions` uses for 2.0.1. HTTP is this extension's libcurl client: `vcpkg.json` pins `curl[ssl,http2]` at baseline `2026.06.24` (`cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3`), connections are reused, HTTP/2 is requested when the peer allows it, and httpfs is not required. The Linux test workflow links the system libcurl. The community distribution workflow installs that vcpkg pin.
 
-### Community extension (pending acceptance)
+### Community extension
 
-This install does not work until DuckDB accepts the submission. The draft descriptor is `community/description.yml`. After that pull request is merged, a DuckDB 2.0.1 build installs it with:
+DuckDB accepted rvbbit. The listing is [rvbbit](https://duckdb.org/community_extensions/extensions/rvbbit). [duckdb/community-extensions#3887](https://github.com/duckdb/community-extensions/pull/3887) was merged on 2026-12-06 at 14:29:47 UTC by sebastiaan-dev. The published descriptor pins `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`. A DuckDB 2.0.1 build installs it with:
 
 ```sql
 INSTALL rvbbit FROM community;
@@ -53,7 +53,7 @@ LOAD rvbbit;
 SELECT rvbbit.version();
 ```
 
-`SET rvbbit_transport = 'mock'` answers without `OPENROUTER_API_KEY`. A live call needs that variable or `CREATE SECRET (TYPE openrouter, KEY '...')`. WASM builds are not part of the draft. Windows builds OpenRouter HTTP and MCP over HTTP and SSE. stdio MCP is not supported on Windows yet: attach raises and says to use `http` or `sse`. The checklist is `community/SUBMITTING.md`.
+`SET rvbbit_transport = 'mock'` answers without `OPENROUTER_API_KEY`. A live call needs that variable or `CREATE SECRET (TYPE openrouter, KEY '...')`. WASM builds are excluded. That published package has no `rvbbit.explain_cost` and no `ESTIMATE` grammar. On Windows, OpenRouter HTTP works, and MCP raises (`rvbbit: MCP is not available on Windows in this build`). The submission notes are `community/SUBMITTING.md`.
 
 ### Build from source
 

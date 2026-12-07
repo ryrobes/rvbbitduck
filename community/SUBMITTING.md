@@ -24,7 +24,7 @@ Checked against `duckdb/community-extensions` `main` in December 2026:
 | `linux_arm64` | included | Default. Same code path. Community CI does not run the test phase for this arch. |
 | `osx_arm64` | included | Default. |
 | `osx_amd64` | included | Opt-in in the matrix. `opt_in_platforms` requests it. |
-| `windows_amd64` | included | Default MSVC build. OpenRouter HTTP uses libcurl. MCP raises: stdio needs POSIX, and the MCP HTTP client is compiled only for POSIX. |
+| `windows_amd64` | included | Default MSVC build. OpenRouter HTTP and MCP over HTTP and SSE use libcurl. stdio MCP raises: it is not supported on Windows yet; use http or sse. |
 | `windows_amd64_mingw` | excluded | Second Windows toolchain. The claimed Windows build is MSVC `windows_amd64`. |
 | `wasm_mvp`, `wasm_eh`, `wasm_threads` | excluded | libcurl is not linked for emscripten. `__EMSCRIPTEN__` already raises instead of posting. A stub binary would still have no OpenRouter or MCP transport. |
 | musl and `windows_arm64` | not claimed | They stay opt-in. They are not excluded and not requested. |
@@ -75,7 +75,7 @@ Excluded: `wasm_mvp`, `wasm_eh`, `wasm_threads` (no libcurl transport), `windows
 
 HTTP is this extension's `vcpkg.json` dependency `curl[ssl,http2]` at the 2.0.1 baseline `cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3`. No merged vcpkg manifest and no `vcpkg_commit` override.
 
-On Windows, OpenRouter HTTP works. MCP raises at runtime: stdio needs POSIX, and the MCP HTTP client is compiled only for POSIX. Grammar (`MEANS`, `FROM MCP`) stays off until `SET active_grammar_extensions = ['rvbbit']`.
+On Windows, OpenRouter HTTP works, and MCP over HTTP and SSE works. stdio MCP raises at runtime: local stdio servers are not supported on Windows yet; use http or sse. Grammar (`MEANS`, `FROM MCP`) stays off until `SET active_grammar_extensions = ['rvbbit']`.
 ```
 
 ## Review notes that are not blockers for 2.0.1
@@ -83,5 +83,5 @@ On Windows, OpenRouter HTTP works. MCP raises at runtime: stdio needs POSIX, and
 - `LOAD rvbbit` does not open a socket and does not register autoload. The first live call does.
 - The C++ extension API, including `GrammarExtension`, is not stable across DuckDB releases. A later DuckDB version needs the `ref_next` process in community-extensions `UPDATING.md`.
 - This repository does not sign extension binaries. Community deploy publishes whatever that pipeline uploads. Unsigned-install policy is DuckDB's, not a key we mint here.
-- Windows MCP is a deliberate runtime error, not a missing compile. Do not describe Windows MCP as supported in the community listing.
+- Windows stdio MCP is a deliberate runtime error. HTTP and SSE MCP are supported. Do not describe Windows stdio as supported in the community listing.
 - MSVC identical-code folding merges functions with the same machine code. DuckDB then treats aggregates with the same callback addresses as one function. `summarize_collection` and `consensus` each touch a distinct volatile so they stay separate. The Windows test on the pinned commit checks both result texts and `max_post_batch() >= 8`.

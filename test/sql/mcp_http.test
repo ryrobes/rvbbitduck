@@ -1,0 +1,178 @@
+# name: test/sql/mcp_http.test
+# description: HTTP and SSE MCP against an in-process loopback server
+# group: [sql]
+
+require rvbbit
+
+statement ok
+SET rvbbit_ignore_env=true;
+
+statement ok
+SET rvbbit_tls_verify=false;
+
+query I
+SELECT rvbbit.mcp_loopback('http', 'http_mcp') LIKE 'http://127.0.0.1:%/';
+----
+true
+
+query I
+SELECT rvbbit.mcp_loopback('sse', 'sse_mcp') LIKE 'http://127.0.0.1:%/sse';
+----
+true
+
+statement ok
+SELECT rvbbit.mcp_attach('gh', 'http_mcp');
+
+query I
+SELECT (rvbbit.mcp_probe('gh')).protocol;
+----
+2025-03-26
+
+query I
+SELECT (rvbbit.mcp_probe('gh')).tool_count;
+----
+2
+
+query I
+SELECT transport FROM rvbbit.mcp_servers() WHERE name = 'gh';
+----
+http
+
+query I
+SELECT read_only FROM rvbbit.mcp_tools('gh') WHERE name = 'echo';
+----
+true
+
+query I
+SELECT read_only FROM rvbbit.mcp_tools('gh') WHERE name = 'write_note';
+----
+false
+
+query I
+SELECT uri FROM rvbbit.mcp_resources('gh');
+----
+memo://note
+
+query I
+SELECT rvbbit.mcp_text('gh', 'echo', '{"message":"hi"}');
+----
+hi
+
+query I
+SELECT rvbbit.mcp_text('gh', 'echo', '{"message":"hi"}');
+----
+hi
+
+query I
+SELECT count(*) FROM rvbbit.mcp_calls() WHERE tool = 'echo' AND cache_hit;
+----
+1
+
+query I
+SELECT message FROM rvbbit.mcp_rows('gh', 'echo', '{"message":"row"}');
+----
+row
+
+statement ok
+SELECT rvbbit.ledger_reset();
+
+statement ok
+SELECT rvbbit.http_log_reset();
+
+query I
+SELECT rvbbit.mcp_text('gh', 'write_note', '{"text":"one"}');
+----
+wrote one
+
+query I
+SELECT count(*) FROM rvbbit.mcp_calls() WHERE tool = 'write_note' AND NOT cache_hit AND mode = 'mutate';
+----
+1
+
+query I
+SELECT count(*) FROM rvbbit.ledger() WHERE kind = 'mcp' AND provider = 'gh';
+----
+1
+
+query III
+SELECT function, cast(est_calls AS INTEGER), confidence
+FROM rvbbit.explain_cost($$SELECT rvbbit.mcp_text('gh', 'echo', '{"message":"cost"}')$$)
+WHERE function = 'mcp_text';
+----
+mcp_text	1	medium
+
+query I
+SELECT contains(notes, 'MCP invocation')
+FROM rvbbit.explain_cost($$SELECT rvbbit.mcp_text('gh', 'echo', '{"message":"cost"}')$$)
+WHERE function = 'mcp_text';
+----
+true
+
+query I
+SELECT count(*) FROM rvbbit.mcp_calls() WHERE tool = 'echo';
+----
+3
+
+statement ok
+SET active_grammar_extensions=['rvbbit'];
+
+query I
+SELECT message FROM MCP gh.echo(message := 'gram');
+----
+gram
+
+statement ok
+CALL MCP gh.write_note(text := 'two') WITH IDEMPOTENCY 'idem-2';
+
+query I
+SELECT idempotency_key FROM rvbbit.mcp_calls() WHERE tool = 'write_note' AND idempotency_key = 'idem-2';
+----
+idem-2
+
+statement ok
+SELECT rvbbit.mcp_attach('sse1', 'sse_mcp');
+
+query I
+SELECT transport FROM rvbbit.mcp_servers() WHERE name = 'sse1';
+----
+sse
+
+query I
+SELECT rvbbit.mcp_text('sse1', 'echo', '{"message":"sse"}');
+----
+sse
+
+query I
+SELECT count(*) FROM rvbbit.http_log()
+WHERE position('sk-mcp-secret' IN url) > 0 OR position('sk-mcp-secret' IN body) > 0;
+----
+0
+
+query I
+SELECT count(*) FROM rvbbit.ledger()
+WHERE position('sk-mcp-secret' IN endpoint) > 0 OR position('sk-mcp-secret' IN model) > 0
+   OR position('sk-mcp-secret' IN provider) > 0;
+----
+0
+
+query I
+SELECT count(*) FROM rvbbit.mcp_calls()
+WHERE position('sk-mcp-secret' IN transport_error) > 0 OR position('sk-mcp-secret' IN idempotency_key) > 0;
+----
+0
+
+query I
+SELECT count(*) > 0 FROM rvbbit.http_log() WHERE kind = 'mcp' AND position('127.0.0.1' IN url) > 0;
+----
+true
+
+query I
+SELECT count(*) FROM rvbbit.http_log() WHERE kind = 'mcp' AND position('127.0.0.1' IN url) = 0;
+----
+0
+
+statement ok
+SELECT rvbbit.mcp_detach('sse1');
+
+statement ok
+SELECT rvbbit.mcp_detach('gh');

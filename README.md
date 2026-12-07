@@ -53,7 +53,7 @@ LOAD rvbbit;
 SELECT rvbbit.version();
 ```
 
-`SET rvbbit_transport = 'mock'` answers without `OPENROUTER_API_KEY`. A live call needs that variable or `CREATE SECRET (TYPE openrouter, KEY '...')`. WASM builds are not part of the draft. Windows builds OpenRouter HTTP; MCP on Windows raises and names the reason. The checklist is `community/SUBMITTING.md`.
+`SET rvbbit_transport = 'mock'` answers without `OPENROUTER_API_KEY`. A live call needs that variable or `CREATE SECRET (TYPE openrouter, KEY '...')`. WASM builds are not part of the draft. Windows builds OpenRouter HTTP and MCP over HTTP and SSE. stdio MCP is not supported on Windows yet: attach raises and says to use `http` or `sse`. The checklist is `community/SUBMITTING.md`.
 
 ### Build from source
 
@@ -269,7 +269,7 @@ That is the shape for a vLLM or llama.cpp server. `API 'openai'` has no decision
 
 ## MCP
 
-`rvbbit.mcp_attach`, `mcp_call`, `mcp_text`, and `mcp_rows` talk to a Model Context Protocol server from SQL. HTTP (streamable, plus legacy SSE) and stdio both run inside this extension. The secret type is `rvbbit_mcp`, not duckdb_mcp's attach form.
+`rvbbit.mcp_attach`, `mcp_call`, `mcp_text`, and `mcp_rows` talk to a Model Context Protocol server from SQL. HTTP (streamable, plus legacy SSE) runs on Linux, macOS, and Windows. stdio runs on Linux and macOS. On Windows, stdio raises `stdio local servers aren't supported on Windows yet; use http or sse`. The secret type is `rvbbit_mcp`, not duckdb_mcp's attach form.
 
 ```sql
 CREATE SECRET gh (TYPE rvbbit_mcp, TRANSPORT 'http', URL 'https://mcp.example/mcp', TOKEN '...');

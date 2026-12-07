@@ -441,7 +441,11 @@ SELECT rvbbit.mcp_attach('gh', 'gh');
 
 `READ_TOOLS` and `MUTATE_TOOLS` also accept a JSON array, `'["read_*","list_*"]'`, or a SQL list, `['read_*', 'list_*']`. A tool with no `readOnlyHint` stays a mutation until one of these lists, or `rvbbit_mcp_read_tools`, names it. A `*` key in that setting applies to every server that has no entry of its own.
 
-Stdio secrets use an absolute `COMMAND`, a list `ARGS`, and a JSON `ENV`. The command must be listed exactly in `rvbbit_mcp_allowed_commands`. One child stays up and is restarted after a crash.
+Stdio secrets use an absolute `COMMAND`, a list `ARGS`, and a JSON `ENV`. The command must be listed exactly in `rvbbit_mcp_allowed_commands`. One child stays up and is restarted after a crash. stdio is POSIX only. On Windows it raises `stdio local servers aren't supported on Windows yet; use http or sse`. HTTP and legacy SSE run on Windows through the same libcurl client as OpenRouter.
+
+### `rvbbit.mcp_loopback(transport VARCHAR, secret_name VARCHAR) → VARCHAR`
+
+Starts a loopback MCP server on `127.0.0.1` and an ephemeral port, then creates or replaces a temporary `rvbbit_mcp` secret of that name. `transport` is `http` or `sse`. The returned URL is the attach address. The secret's token is a fixed test value and is not written to the ledger or `http_log`. This is the server the SQL tests use so Windows CI can round-trip HTTP and SSE without a network.
 
 ### `rvbbit.mcp_detach(name VARCHAR) → BOOLEAN`
 

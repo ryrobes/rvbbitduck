@@ -4,6 +4,8 @@
 
 require rvbbit
 
+require notwindows
+
 statement ok
 CREATE SECRET bare (TYPE rvbbit_mcp, TRANSPORT 'stdio', COMMAND '/bin/true');
 

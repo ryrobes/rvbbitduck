@@ -1,0 +1,34 @@
+# name: test/sql/mcp_stdio_windows.test
+# description: stdio MCP stays unsupported on Windows and says to use http or sse
+# group: [sql]
+
+require rvbbit
+
+require windows
+
+statement ok
+CREATE SECRET bare (TYPE rvbbit_mcp, TRANSPORT 'stdio', COMMAND 'C:/Windows/System32/cmd.exe');
+
+statement error
+SELECT rvbbit.mcp_attach('nope', 'bare');
+----
+stdio local servers aren't supported on Windows yet
+
+statement ok
+SET rvbbit_mcp_allowed_commands='C:/Windows/System32/cmd.exe';
+
+statement error
+SELECT rvbbit.mcp_attach('still', 'bare');
+----
+use http or sse
+
+statement ok
+SET rvbbit_mcp_max_mutations=1;
+
+statement ok
+SET lock_configuration=true;
+
+statement error
+SET rvbbit_mcp_allowed_commands='C:/Windows/System32/where.exe';
+----
+locked

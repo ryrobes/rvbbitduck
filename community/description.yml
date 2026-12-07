@@ -39,10 +39,10 @@ docs:
     `LOAD rvbbit` does not open a network connection and does not autoload. `SET rvbbit_transport = 'mock'`
     answers from a local fixture, which is what the example above uses.
 
-    MCP talks to a server you attach with a `rvbbit_mcp` secret. HTTP MCP works on Linux and macOS.
-    stdio MCP is POSIX-only and requires an absolute path in `rvbbit_mcp_allowed_commands`.
-    On Windows, OpenRouter HTTP still works, and MCP raises a clear error. WASM builds are not published:
-    the HTTP client is libcurl, and the emscripten build has no transport.
+    MCP talks to a server you attach with a `rvbbit_mcp` secret. HTTP and legacy SSE MCP work on
+    Linux, macOS, and Windows. stdio MCP is POSIX-only and requires an absolute path in
+    `rvbbit_mcp_allowed_commands`. On Windows, stdio raises and says to use http or sse.
+    WASM builds are not published: the HTTP client is libcurl, and the emscripten build has no transport.
 
     Grammar words such as `MEANS` and `FROM MCP` stay off until
     `SET active_grammar_extensions = ['rvbbit']`.

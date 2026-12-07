@@ -1,3 +1,10 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
 #include "engine.hpp"
 #include "json_mini.hpp"
 
@@ -29,11 +36,11 @@
 #include <mutex>
 #include <thread>
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
+#if !defined(__EMSCRIPTEN__)
 #include <curl/curl.h>
+#endif
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -68,18 +75,24 @@ string Lower(string value) {
 	return value;
 }
 
-void RefusePlatform() {
+void RefuseWasm() {
+#if defined(__EMSCRIPTEN__)
+	throw InvalidInputException("rvbbit MCP is not available in this WASM build");
+#endif
+}
+
+// stdio still needs a POSIX process. HTTP and SSE use libcurl on Windows.
+void RefuseStdioPlatform() {
 #if defined(__EMSCRIPTEN__)
 	throw InvalidInputException("rvbbit MCP is not available in this WASM build");
 #elif defined(_WIN32)
 	throw InvalidInputException(
-	    "rvbbit: MCP is not available on Windows in this build. stdio needs a POSIX process, and the MCP "
-	    "HTTP client is compiled only for POSIX. OpenRouter calls still use libcurl.");
+	    "rvbbit: stdio local servers aren't supported on Windows yet; use http or sse");
 #endif
 }
 
 void RefuseExternal(ClientContext &context) {
-	RefusePlatform();
+	RefuseWasm();
 	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
 		throw InvalidInputException("rvbbit: MCP is disabled because enable_external_access is false");
 	}
@@ -396,10 +409,7 @@ struct Server {
 	vector<ToolInfo> tools;
 	vector<ResourceInfo> resources;
 	std::mutex mu;
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-	pid_t pid = -1;
-	int in_fd = -1;
-	int out_fd = -1;
+#if !defined(__EMSCRIPTEN__)
 	std::thread sse_thread;
 	std::mutex sse_mu;
 	std::condition_variable sse_cv;
@@ -407,6 +417,11 @@ struct Server {
 	string sse_post;
 	std::atomic<bool> sse_stop {false};
 	CURL *sse_easy = nullptr;
+#endif
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+	pid_t pid = -1;
+	int in_fd = -1;
+	int out_fd = -1;
 #endif
 	unordered_map<string, string> read_cache;
 
@@ -457,7 +472,22 @@ void Remember(ClientContext &context, CallLog row, const string &endpoint, const
 	               endpoint, token);
 }
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__)
+
+void EnsureCurl() {
+	static std::once_flag once;
+	std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
+// A loopback MCP server must not follow HTTP_PROXY. Remote URLs keep the process proxy.
+void MaybeNoProxy(CURL *easy, const string &url) {
+	auto scheme = url.find("://");
+	auto start = scheme == string::npos ? 0 : scheme + 3;
+	auto host = url.substr(start);
+	if (host.rfind("127.0.0.1", 0) == 0 || host.rfind("localhost", 0) == 0 || host.rfind("[::1]", 0) == 0) {
+		curl_easy_setopt(easy, CURLOPT_NOPROXY, "*");
+	}
+}
 
 size_t WriteToString(char *ptr, size_t size, size_t nmemb, void *userdata) {
 	auto *out = static_cast<string *>(userdata);
@@ -487,6 +517,7 @@ struct HttpReply {
 HttpReply HttpPost(ClientContext &context, const string &url, const string &payload, const vector<string> &headers,
                    int timeout_sec) {
 	HttpReply reply;
+	EnsureCurl();
 	CURL *easy = curl_easy_init();
 	if (!easy) {
 		reply.error = "could not start an HTTP transfer";
@@ -500,7 +531,8 @@ HttpReply HttpPost(ClientContext &context, const string &url, const string &payl
 	curl_easy_setopt(easy, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(easy, CURLOPT_POST, 1L);
 	curl_easy_setopt(easy, CURLOPT_POSTFIELDS, payload.data());
-	curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
+	// long is 32-bit on Windows. The large size option stays correct for a big tool payload.
+	curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(payload.size()));
 	curl_easy_setopt(easy, CURLOPT_HTTPHEADER, list);
 	curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, WriteToString);
 	curl_easy_setopt(easy, CURLOPT_WRITEDATA, &reply.body);
@@ -509,9 +541,12 @@ HttpReply HttpPost(ClientContext &context, const string &url, const string &payl
 	curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
 	curl_easy_setopt(easy, CURLOPT_TIMEOUT, static_cast<long>(timeout_sec));
 	curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 10L);
+	// Ignored on Windows, where libcurl does not use signals. Required on POSIX so a timeout
+	// cannot use the process-wide SIGALRM handler.
 	curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
 	curl_easy_setopt(easy, CURLOPT_USERAGENT, "rvbbitduck");
+	MaybeNoProxy(easy, url);
 	auto verify = SettingBool(context, "rvbbit_tls_verify", true);
 	curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, verify ? 1L : 0L);
 	curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, verify ? 2L : 0L);
@@ -564,6 +599,7 @@ Json ParseRpcBody(const string &body, const string &id) {
 	return Json::Parse(data);
 }
 
+#if !defined(_WIN32)
 void SpawnChild(Server &server) {
 	if (server.pid > 0) {
 		int status = 0;
@@ -705,6 +741,7 @@ void WriteLine(Server &server, const string &payload) {
 		sent += static_cast<size_t>(n);
 	}
 }
+#endif
 
 size_t SseWrite(char *ptr, size_t size, size_t nmemb, void *userdata) {
 	auto *server = static_cast<Server *>(userdata);
@@ -761,12 +798,14 @@ void StopSse(Server &server) {
 
 Server::~Server() {
 	StopSse(*this);
+#if !defined(_WIN32)
 	StopChild(*this);
+#endif
 }
 
 void StartSse(Server &server, ClientContext &context) {
 	StopSse(server);
-	curl_global_init(CURL_GLOBAL_DEFAULT);
+	EnsureCurl();
 	server.sse_stop = false;
 	auto url = server.url;
 	auto verify = SettingBool(context, "rvbbit_tls_verify", true);
@@ -787,7 +826,9 @@ void StartSse(Server &server, ClientContext &context) {
 			curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, SseWrite);
 			curl_easy_setopt(easy, CURLOPT_WRITEDATA, server_ptr);
 			curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+			// Same as HttpPost: a no-op on Windows, and the POSIX way to avoid SIGALRM.
 			curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+			MaybeNoProxy(easy, url);
 			curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, verify ? 1L : 0L);
 			curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, verify ? 2L : 0L);
 			curl_easy_setopt(easy, CURLOPT_TIMEOUT, 0L);
@@ -820,6 +861,7 @@ void StartSse(Server &server, ClientContext &context) {
 	}
 }
 
+#if !defined(_WIN32)
 Json StdioExchange(Server &server, ClientContext &context, const string &payload, const string &id, bool wait,
                    int timeout_sec) {
 	if (!ChildAlive(server)) {
@@ -848,6 +890,7 @@ Json StdioExchange(Server &server, ClientContext &context, const string &payload
 		}
 	}
 }
+#endif
 
 Json HttpExchange(Server &server, ClientContext &context, const string &payload, bool wait, int timeout_sec) {
 	vector<string> headers;
@@ -864,6 +907,8 @@ Json HttpExchange(Server &server, ClientContext &context, const string &payload,
 	if (!server.token.empty()) {
 		headers.push_back("Authorization: Bearer " + server.token);
 	}
+	// Keep libcurl from waiting on 100-continue before a small JSON body.
+	headers.push_back("Expect:");
 	for (auto &header : server.headers) {
 		headers.push_back(header.first + ": " + header.second);
 	}
@@ -905,7 +950,7 @@ Json HttpExchange(Server &server, ClientContext &context, const string &payload,
 
 #endif
 
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__)
 Server::~Server() {
 }
 #endif
@@ -928,13 +973,13 @@ Json RpcMessage(const string &id, const string &method, Json params, bool notifi
 }
 
 Json Exchange(Server &server, ClientContext &context, const string &method, Json params, bool notification) {
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__)
 	(void)server;
 	(void)context;
 	(void)method;
 	(void)params;
 	(void)notification;
-	RefusePlatform();
+	RefuseWasm();
 	return Json::Object();
 #else
 	auto id = NextId();
@@ -943,9 +988,13 @@ Json Exchange(Server &server, ClientContext &context, const string &method, Json
 	if (timeout < 1) {
 		timeout = 1;
 	}
-	Json message;
+	Json message = Json::Object();
 	if (server.transport == "stdio") {
+#if defined(_WIN32)
+		RefuseStdioPlatform();
+#else
 		message = StdioExchange(server, context, payload, id, !notification, timeout);
+#endif
 	} else {
 		message = HttpExchange(server, context, payload, !notification, timeout);
 	}
@@ -1227,21 +1276,21 @@ void ReadSecret(ClientContext &context, Server &server, const string &secret_nam
 void Connect(Server &server, ClientContext &context) {
 	RefuseExternal(context);
 	if (server.transport == "stdio") {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+		RefuseStdioPlatform();
+#else
 		RequireCommand(context, server.command);
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 		if (!ChildAlive(server)) {
 			SpawnChild(server);
 		}
-#else
-		RefusePlatform();
 #endif
 	} else if (server.url.empty()) {
 		throw InvalidInputException("rvbbit: MCP HTTP secret needs URL");
 	} else if (server.transport == "sse") {
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-		StartSse(server, context);
+#if defined(__EMSCRIPTEN__)
+		RefuseWasm();
 #else
-		RefusePlatform();
+		StartSse(server, context);
 #endif
 	}
 	Json params = Json::Object();
@@ -1510,10 +1559,12 @@ void Attach(ClientContext &context, const string &name, const string &secret_nam
 		std::lock_guard<std::mutex> lock(state.mu);
 		auto previous = state.servers.find(name);
 		if (previous != state.servers.end()) {
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__)
 			std::lock_guard<std::mutex> server_lock(previous->second->mu);
 			StopSse(*previous->second);
+#if !defined(_WIN32)
 			StopChild(*previous->second);
+#endif
 #endif
 		}
 		state.servers[name] = server;
@@ -1533,10 +1584,12 @@ void Detach(ClientContext &context, const string &name) {
 		server = found->second;
 		state.servers.erase(found);
 	}
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__)
 	std::lock_guard<std::mutex> lock(server->mu);
 	StopSse(*server);
+#if !defined(_WIN32)
 	StopChild(*server);
+#endif
 #endif
 	McpDropAttachment(context, name);
 }
@@ -2594,6 +2647,21 @@ void McpRowsScanReal(ClientContext &context, TableFunctionInput &input, DataChun
 	ResourcesScan(context, input, output);
 }
 
+string StartMcpLoopback(ClientContext &context, const string &transport, const string &secret_name);
+
+void LoopbackFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	for (idx_t row = 0; row < args.size(); row++) {
+		if (args.ColumnCount() < 2 || args.data[0].GetValue(row).IsNull() || args.data[1].GetValue(row).IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		auto transport = StringValue::Get(args.data[0].GetValue(row));
+		auto secret_name = StringValue::Get(args.data[1].GetValue(row));
+		result.SetValue(row, Value(StartMcpLoopback(context, transport, secret_name)));
+	}
+}
+
 void RegisterMcpFunctions(ExtensionLoader &loader) {
 	ScalarFunctionSet call_set(Identifier("mcp_call"));
 	auto call = McpScalar("mcp_call", CallFunction, false);
@@ -2690,6 +2758,15 @@ void RegisterMcpFunctions(ExtensionLoader &loader) {
 	is_error_fun.SetFallible();
 	is_error_fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(is_error_fun);
+	// Distinct from the other scalar callbacks. MSVC identical-code folding must not merge it.
+	ScalarFunction loopback_fun(Identifier("mcp_loopback"),
+	                            {FunctionParameter(Identifier("transport"), LogicalType::VARCHAR),
+	                             FunctionParameter(Identifier("secret_name"), LogicalType::VARCHAR)},
+	                            LogicalType::VARCHAR, LoopbackFunction);
+	loopback_fun.SetVolatile();
+	loopback_fun.SetFallible();
+	loopback_fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	loader.RegisterFunction(loopback_fun);
 	RegisterMcpParserHint(DBConfig::GetConfig(loader.GetDatabaseInstance()));
 	(void)call_set;
 }

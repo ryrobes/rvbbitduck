@@ -21,6 +21,7 @@ set(EXTENSION_SOURCES
     src/engine.cpp
     src/providers.cpp
     src/mcp.cpp
+    src/mcp_loopback.cpp
     src/decisions.cpp
     src/llm.cpp
     src/operators.cpp
@@ -43,6 +44,10 @@ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 find_package(CURL REQUIRED)
 target_link_libraries(${EXTENSION_NAME} CURL::libcurl)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} CURL::libcurl)
+if(WIN32)
+  target_link_libraries(${EXTENSION_NAME} ws2_32)
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} ws2_32)
+endif()
 
 install(
   TARGETS ${EXTENSION_NAME}

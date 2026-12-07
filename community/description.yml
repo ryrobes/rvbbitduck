@@ -16,7 +16,7 @@ extension:
 
 repo:
   github: ryrobes/rvbbitduck
-  ref: cb7b21279df4f1cb7fe66c4ad1b6f18274402bde
+  ref: 1b86326e97c112dd43283fe099d6dd50369755f6
 
 docs:
   hello_world: |

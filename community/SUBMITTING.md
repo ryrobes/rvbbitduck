@@ -31,9 +31,11 @@ Checked against `duckdb/community-extensions` `main` in December 2026:
 
 ## Green distribution commit
 
-`repo.ref` is `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`.
+`repo.ref` is `1b86326e97c112dd43283fe099d6dd50369755f6`.
 
-Community distribution run: https://github.com/ryrobes/rvbbitduck/actions/runs/47498090717
+Community distribution run: https://github.com/ryrobes/rvbbitduck/actions/runs/47720240051
+
+Linux CI on the same commit: https://github.com/ryrobes/rvbbitduck/actions/runs/47720239565
 
 | Platform | Result |
 |---|---|
@@ -41,7 +43,7 @@ Community distribution run: https://github.com/ryrobes/rvbbitduck/actions/runs/4
 | `linux_arm64` | success. Community CI does not run the test phase for this arch. |
 | `osx_arm64` | success, including tests |
 | `osx_amd64` | success. This arch is cross-compiled; tests run on `osx_arm64`. |
-| `windows_amd64` | success, including tests |
+| `windows_amd64` | success, including tests. `test/sql/mcp_http.test` ran; the only skips were `require vss` and `require notwindows`. |
 | `wasm_mvp`, `wasm_eh`, `wasm_threads`, `windows_amd64_mingw` | skipped. They are excluded. |
 
 A later commit that only changes `community/` or markdown does not start a new distribution build. Do not point `repo.ref` at that commit.
@@ -66,7 +68,7 @@ Body:
 ```text
 Add `rvbbit` for DuckDB 2.0.1 (`v2.0-cyanoptera`).
 
-`repo.ref` is `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`, whose community distribution run is green on every claimed platform: https://github.com/ryrobes/rvbbitduck/actions/runs/47498090717
+`repo.ref` is `1b86326e97c112dd43283fe099d6dd50369755f6`, whose community distribution run is green on every claimed platform: https://github.com/ryrobes/rvbbitduck/actions/runs/47720240051
 
 Claimed: `linux_amd64`, `linux_arm64`, `osx_arm64`, `osx_amd64` (opt-in), `windows_amd64`.
 Excluded: `wasm_mvp`, `wasm_eh`, `wasm_threads` (no libcurl transport), `windows_amd64_mingw` (MSVC `windows_amd64` is the Windows build).

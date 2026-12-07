@@ -44,5 +44,13 @@ docs:
     `rvbbit_mcp_allowed_commands`. On Windows, stdio raises and says to use http or sse.
     WASM builds are not published: the HTTP client is libcurl, and the emscripten build has no transport.
 
-    Grammar words such as `MEANS` and `FROM MCP` stay off until
+    `rvbbit.explain_cost` plans a query and estimates calls without running it. Constant arguments
+    probe the judgment cache. Other calls use ledger hit rate, tokens, and cost. Cost is NULL when
+    the ledger has no price for that model. MCP calls are counted and not priced.
+    `ESTIMATE` and `EXPLAIN RVBBIT` are the grammar forms.
+
+    A connection failure or a non-retryable 4xx raises. After retries, `truth`, `choose`, and
+    `decide` return NULL. That NULL is not false and not a fallback label.
+
+    Grammar words such as `MEANS`, `FROM MCP`, and `ESTIMATE` stay off until
     `SET active_grammar_extensions = ['rvbbit']`.

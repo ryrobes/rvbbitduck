@@ -31,7 +31,7 @@ SET active_grammar_extensions = ['rvbbit'];
 
 ## Decisions
 
-A failed provider call is NULL for `truth`, `truth_score`, `choose`, and `decide`. It is never `false` and never a fallback label. `truth` is true only when the score is strictly greater than the threshold (default 0.5). NULL inputs skip the call.
+A connection failure raises (`rvbbit could not connect to ...`). A non-retryable 4xx raises too: 401, 403, 400, and every other 4xx except 408 and 429. Those do not come back as NULL. `test/sql/auth.test` checks this on `truth`, `choose`, `sentiment`, `prompt`, `decision_tree`, `embed`, `locate`, and `truth_rank`. 429, 408, and 5xx are retried. After those retries are used up, `truth`, `truth_score`, `choose`, and `decide` return NULL. That NULL is not `false` and not a fallback label. `decision_tree` and `run_tree` still return the tree struct, with `status = 'unavailable'`. `semantic_case`, `prompt`, and the catalog operators return NULL, except an empty chat completion, which raises. `embed` raises. A blocking pre-ward raises. A blocking post-ward returns NULL and is not cached. `truth` is true only when the score is strictly greater than the threshold (default 0.5). NULL inputs skip the call.
 
 ```sql
 SELECT id
@@ -337,7 +337,7 @@ Put cheap predicates first in `WHERE`. The functions are volatile, so the planne
 
 ## MCP
 
-`FROM MCP` and `CALL MCP` desugar to `rvbbit.mcp_rows` and `rvbbit.mcp_call`. The server must already be attached, and the tool must be in its tool list. The name is the attach name. `mcp_<attach name>` also works, which is the default schema `mcp_wrap` uses. Arguments are `name := value` or one JSON string. `CALL` also takes `WITH IDEMPOTENCY 'key'` or `idempotency_key := 'key'`, and returns one row with `result` and `is_error`. With the grammar off, those statements fail with a parser error that says to `SET active_grammar_extensions = ['rvbbit']`.
+`FROM MCP` and `CALL MCP` desugar to `rvbbit.mcp_rows` and `rvbbit.mcp_call`. The server must already be attached, and the tool must be in its tool list. The name is the attach name. `mcp_<attach name>` also works, which is the default schema `mcp_wrap` uses. Arguments are `name := value` or one JSON string. `CALL` also takes `WITH IDEMPOTENCY 'key'` or `idempotency_key := 'key'`, and returns one row with `result` and `is_error`. With the grammar off, those statements fail with a parser error that says to `SET active_grammar_extensions = ['rvbbit']`. HTTP and legacy SSE work on Linux, macOS, and Windows. stdio is POSIX-only; on Windows, attach raises and says to use `http` or `sse`.
 
 ```sql
 SELECT * FROM MCP gh.list_directory(path := '.');
@@ -362,7 +362,7 @@ EXPLAIN RVBBIT
 SELECT rvbbit.means(body, 'wants to cancel') FROM tickets;
 ```
 
-The table is the same one `rvbbit.explain_cost` returns. Limits, filters, aggregates, and trees are described in [FUNCTIONS.md](FUNCTIONS.md#cost-estimate).
+The table is the same one `rvbbit.explain_cost` returns. It does not run the inner statement. A constant call probes the same cache key runtime uses, so a hit is 0 calls. Other calls use the ledger hit rate for that model. `est_cost_usd` and `est_latency_ms` are NULL when the ledger has no priced call. Column text length is unknown, row counts are DuckDB's cardinality, a model read from a column is priced as the session default, retries are not counted, and MCP is an invocation count with no price. The rest is in [FUNCTIONS.md](FUNCTIONS.md#cost-estimate).
 
 ## What the grammar API allowed
 

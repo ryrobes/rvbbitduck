@@ -21,6 +21,8 @@ Examples use `SET rvbbit_transport = 'mock'`, so the outputs below are the mock 
 
 ## Decisions
 
+A connection failure raises (`rvbbit could not connect to ...`). A non-retryable 4xx raises too: 401, 403, 400, and every other 4xx except 408 and 429. Those do not come back as NULL. 429, 408, and 5xx are retried. After those retries are used up, `truth`, `truth_score`, `choose`, and `decide` return NULL. That NULL is not `false` and not a fallback label. `decision_tree` and `run_tree` return the tree struct with `status = 'unavailable'`. `semantic_case`, `prompt`, and the catalog operators return NULL, except an empty chat completion, which raises. `embed` raises. NULL inputs skip the call.
+
 ### `rvbbit.truth(state VARCHAR, predicate VARCHAR, threshold DOUBLE = 0.5, model VARCHAR = NULL) → BOOLEAN`
 
 True when the state meets the predicate at or above the threshold.
@@ -544,20 +546,29 @@ True when that JSON has `"isError": true`. `CALL MCP` uses it for the `is_error`
 
 ### `rvbbit.explain_cost(sql VARCHAR) → TABLE(node_type VARCHAR, function VARCHAR, model VARCHAR, arg_source VARCHAR, args_preview VARCHAR, est_rows DOUBLE, cache_hit_rate DOUBLE, est_calls DOUBLE, est_prompt_tokens DOUBLE, est_completion_tokens DOUBLE, est_cost_usd DOUBLE, est_latency_ms DOUBLE, confidence VARCHAR, notes VARCHAR)`
 
-Plans `sql` and estimates rvbbit model and MCP calls without running the statement. The last row is `TOTAL`. `cache_hit_rate`, token, cost, and latency cells are NULL when the ledger has no history for that model. A constant call probes the same cache key runtime uses, so a hit is 0 calls.
+Plans `sql` and estimates rvbbit model and MCP calls without running the statement. Each call is a row. The last row is `TOTAL`.
+
+Two sources fill the numbers:
+
+- **Ledger history.** When that model already has ledger rows, `cache_hit_rate` is hits over rows, and token, cost, and latency are the averages of the non-hit rows. `est_cost_usd` and `est_latency_ms` are NULL when the ledger has no priced call for the model. The estimate does not invent a price.
+- **Constant-argument cache probe.** When every argument is a constant, the planner probes the same cache key runtime uses. A hit is 0 calls and a hit rate of 1. A miss is the row estimate and a hit rate of 0, even with an empty ledger. A non-constant call leaves `cache_hit_rate` NULL until the ledger has history.
 
 ```sql
-SELECT function, est_calls, est_cost_usd, confidence, notes
+SET rvbbit_transport = 'mock';
+SET rvbbit_ignore_env = true;
+
+SELECT function, model, arg_source, cast(est_calls AS INTEGER) AS calls,
+       est_cost_usd IS NULL AS unpriced, confidence
 FROM rvbbit.explain_cost($$
-  SELECT rvbbit.truth(body, 'the customer wants to cancel')
-  FROM tickets
-  LIMIT 100
-$$);
+  SELECT rvbbit.truth('please cancel', 'wants to cancel')
+$$)
+WHERE function = 'truth';
+-- truth | typesafe/jev-1.13 | constant | 1 | true | medium
 ```
 
 `ESTIMATE <query>` and `EXPLAIN RVBBIT <query>` are the grammar spellings. They are off until `SET active_grammar_extensions = ['rvbbit']`. Plain `EXPLAIN` is unchanged.
 
-The estimate does not sample column text, so a token fallback of `characters / 4` only sees constants. Row counts are DuckDB's cardinality. A model read from a column is priced as the session default. Retries are not included. A tree branch with no cached judgment uses probability 0.5. Aggregates are counted by group and batch, not by input row. MCP is an invocation count; `mcp_rows` is not called while estimating.
+The limits are the same ones the README lists. Column text length is unknown, so `characters / 4` only sees constants, and only when the ledger has no token average. `est_rows` is DuckDB's cardinality. A model read from a column is priced as the session default. Retries are not counted. A tree branch with no cached judgment uses probability 0.5. Aggregates are counted by group and batch, not by input row. MCP is an invocation count and is not priced; `mcp_rows` is not called while estimating.
 
 ### Grammar
 

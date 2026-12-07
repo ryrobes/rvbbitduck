@@ -75,6 +75,8 @@ Excluded: `wasm_mvp`, `wasm_eh`, `wasm_threads` (no libcurl transport), `windows
 
 `LOAD rvbbit` does not open a network connection and does not autoload. The hello-world example uses `SET rvbbit_transport = 'mock'` and needs no API key. A live call needs `OPENROUTER_API_KEY` or `CREATE SECRET (TYPE openrouter, ...)`.
 
+`rvbbit.explain_cost` estimates model and MCP calls without running the statement. `ESTIMATE` and `EXPLAIN RVBBIT` are the grammar forms, off until `SET active_grammar_extensions = ['rvbbit']`. A connection failure or a non-retryable 4xx raises. After retries, `truth`, `choose`, and `decide` return NULL.
+
 HTTP is this extension's `vcpkg.json` dependency `curl[ssl,http2]` at the 2.0.1 baseline `cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3`. No merged vcpkg manifest and no `vcpkg_commit` override.
 
 On Windows, OpenRouter HTTP works, and MCP over HTTP and SSE works. stdio MCP raises at runtime: local stdio servers are not supported on Windows yet; use http or sse. Grammar (`MEANS`, `FROM MCP`) stays off until `SET active_grammar_extensions = ['rvbbit']`.

@@ -2,7 +2,7 @@
 
 DuckDB accepted rvbbit. [duckdb/community-extensions#3887](https://github.com/duckdb/community-extensions/pull/3887) was merged on 2026-12-06 at 14:29:47 UTC by sebastiaan-dev. The listing is https://duckdb.org/community_extensions/extensions/rvbbit.
 
-The published `repo.ref` is `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`. A DuckDB 2.0.1 build installs that package with:
+The published `repo.ref` is `1b86326e97c112dd43283fe099d6dd50369755f6`, set by the follow-up [duckdb/community-extensions#3918](https://github.com/duckdb/community-extensions/pull/3918), which merged on 2026-12-08 at 14:55:34 UTC. A DuckDB 2.0.1 build installs that package with:
 
 ```sql
 INSTALL rvbbit FROM community;
@@ -10,7 +10,7 @@ LOAD rvbbit;
 SELECT rvbbit.version();
 ```
 
-That published package has no `explain_cost` and no `ESTIMATE` grammar, and it has no Windows HTTP or SSE MCP. On Windows, OpenRouter HTTP works, and MCP raises. This file is the checklist for that submission. Nothing here forks or writes to `duckdb/community-extensions`.
+That published package includes `explain_cost` and the `ESTIMATE` grammar, and MCP over HTTP and SSE on Windows. On Windows, stdio MCP still raises and says to use http or sse. This file is the checklist for that submission. Nothing here forks or writes to `duckdb/community-extensions`.
 
 ## What community-extensions builds today
 
@@ -27,7 +27,7 @@ Checked against `duckdb/community-extensions` `main` in December 2026:
 
 ## Claimed and excluded platforms
 
-These rows describe `community/description.yml` in this repository. The published package is the earlier pin: on that Windows build, OpenRouter HTTP works and MCP raises.
+These rows describe `community/description.yml` in this repository, which is the pin DuckDB published.
 
 | Platform | Claim | Why |
 |---|---|---|
@@ -42,7 +42,7 @@ These rows describe `community/description.yml` in this repository. The publishe
 
 ## Green distribution commit
 
-`community/description.yml` in this repository sets `repo.ref` to `1b86326e97c112dd43283fe099d6dd50369755f6`. DuckDB published `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`.
+`community/description.yml` in this repository sets `repo.ref` to `1b86326e97c112dd43283fe099d6dd50369755f6`. DuckDB published the same ref.
 
 Community distribution run: https://github.com/ryrobes/rvbbitduck/actions/runs/47720240051
 
@@ -61,7 +61,7 @@ A later commit that only changes `community/` or markdown does not start a new d
 
 ## The community-extensions pull request
 
-[duckdb/community-extensions#3887](https://github.com/duckdb/community-extensions/pull/3887) merged on 2026-12-06 at 14:29:47 UTC. The descriptor DuckDB published pins `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`. The steps below are the checklist that prepared the submission. The draft body describes `community/description.yml` in this repository, whose ref is later than that published pin.
+[duckdb/community-extensions#3887](https://github.com/duckdb/community-extensions/pull/3887) merged on 2026-12-06 at 14:29:47 UTC. The descriptor DuckDB first published pinned `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`. The follow-up [duckdb/community-extensions#3918](https://github.com/duckdb/community-extensions/pull/3918) merged on 2026-12-08 at 14:55:34 UTC and moved it to `1b86326e97c112dd43283fe099d6dd50369755f6`. The steps below are the checklist that prepared the submission.
 
 1. Fork `duckdb/community-extensions` and branch from `main`.
 2. Copy `community/description.yml` to `extensions/rvbbit/description.yml`. The directory name must equal `extension.name`.
@@ -74,7 +74,7 @@ Title:
 Add the rvbbit community extension
 ```
 
-Draft body for the local descriptor (`1b86326e97c112dd43283fe099d6dd50369755f6`). That ref is later than the published pin, so this text is not a description of the package `INSTALL rvbbit FROM community` serves:
+Draft body for the descriptor (`1b86326e97c112dd43283fe099d6dd50369755f6`), which is now the published pin, so this text describes the package `INSTALL rvbbit FROM community` serves:
 
 ```text
 Add `rvbbit` for DuckDB 2.0.1 (`v2.0-cyanoptera`).
@@ -98,5 +98,5 @@ On Windows, OpenRouter HTTP works, and MCP over HTTP and SSE works. stdio MCP ra
 - `LOAD rvbbit` does not open a socket and does not register autoload. The first live call does.
 - The C++ extension API, including `GrammarExtension`, is not stable across DuckDB releases. A later DuckDB version needs the `ref_next` process in community-extensions `UPDATING.md`.
 - This repository does not sign extension binaries. Community deploy publishes whatever that pipeline uploads. Unsigned-install policy is DuckDB's, not a key we mint here.
-- On this repository's `main`, Windows stdio MCP is a deliberate runtime error, and HTTP and SSE MCP are supported. The published community package is the earlier pin: on that Windows build, OpenRouter HTTP works and MCP raises. Do not describe Windows stdio as supported in the community listing.
+- On this repository's `main`, Windows stdio MCP is a deliberate runtime error, and HTTP and SSE MCP are supported. The published community package is that same pin, so the same applies to it. Do not describe Windows stdio as supported in the community listing.
 - MSVC identical-code folding merges functions with the same machine code. DuckDB then treats aggregates with the same callback addresses as one function. `summarize_collection` and `consensus` each touch a distinct volatile so they stay separate. The Windows test on the pinned commit checks both result texts and `max_post_batch() >= 8`.

@@ -45,7 +45,7 @@ Pinned to DuckDB **2.0.1** (`v2.0.1`, `8d78114e90a53823803660bf821f6073ac87da8c`
 
 ### Community extension
 
-DuckDB accepted rvbbit. The listing is [rvbbit](https://duckdb.org/community_extensions/extensions/rvbbit). [duckdb/community-extensions#3887](https://github.com/duckdb/community-extensions/pull/3887) was merged on 2026-12-06 at 14:29:47 UTC by sebastiaan-dev. The published descriptor pins `cb7b21279df4f1cb7fe66c4ad1b6f18274402bde`. A DuckDB 2.0.1 build installs it with:
+DuckDB accepted rvbbit. The listing is [rvbbit](https://duckdb.org/community_extensions/extensions/rvbbit). [duckdb/community-extensions#3887](https://github.com/duckdb/community-extensions/pull/3887) was merged on 2026-12-06 at 14:29:47 UTC by sebastiaan-dev. The follow-up [duckdb/community-extensions#3918](https://github.com/duckdb/community-extensions/pull/3918) merged on 2026-12-08 at 14:55:34 UTC and moved the published descriptor to `1b86326e97c112dd43283fe099d6dd50369755f6`. A DuckDB 2.0.1 build installs it with:
 
 ```sql
 INSTALL rvbbit FROM community;
@@ -53,7 +53,7 @@ LOAD rvbbit;
 SELECT rvbbit.version();
 ```
 
-`SET rvbbit_transport = 'mock'` answers without `OPENROUTER_API_KEY`. A live call needs that variable or `CREATE SECRET (TYPE openrouter, KEY '...')`. WASM builds are excluded. That published package has no `rvbbit.explain_cost` and no `ESTIMATE` grammar. On Windows, OpenRouter HTTP works, and MCP raises (`rvbbit: MCP is not available on Windows in this build`). The submission notes are `community/SUBMITTING.md`.
+`SET rvbbit_transport = 'mock'` answers without `OPENROUTER_API_KEY`. A live call needs that variable or `CREATE SECRET (TYPE openrouter, KEY '...')`. WASM builds are excluded. That published package includes `rvbbit.explain_cost` and the `ESTIMATE` grammar, and MCP over HTTP and SSE on Windows. On Windows, stdio MCP still raises and says to use http or sse. The submission notes are `community/SUBMITTING.md`.
 
 ### Build from source
 
